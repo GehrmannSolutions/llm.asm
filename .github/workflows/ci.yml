@@ -40,6 +40,25 @@ jobs:
           python3 tests/test_tiny_c.py build/test_tiny_c
           python3 tests/test_http_security.py build/native_http_sec
 
+  # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options) with a
+  # guard-page oracle: replay the committed corpus, then a short bounded libFuzzer run.
+  fuzz:
+    name: parser fuzzers (replay + short)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils clang   # clang ships the libFuzzer runtime on ubuntu-latest
+      - name: Replay committed corpora and self-test the oracle
+        working-directory: 00-engine/baremetal
+        run: make fuzz-replay
+      - name: Short bounded regression fuzz
+        working-directory: 00-engine/baremetal
+        run: make fuzz FUZZ_SECONDS=30
+
   # Pure toolchain check: every phase assembles and links. No model needed.
   build:
     name: build (all phases)
