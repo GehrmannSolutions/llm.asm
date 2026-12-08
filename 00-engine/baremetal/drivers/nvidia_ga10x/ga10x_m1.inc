@@ -408,17 +408,8 @@ ga102_run_fwsec_frts:
     mov qword [rsi+32],GSPRM_BOOT_SIZE  ; 24576 B bootloader
     mov rax,[fw_ranges+8]               ; 84226048 B .fwimage
     mov [rsi+40],rax
-    ; GSP heap as R610 _kgspCalculateFwHeapSize sizes it for GA10x baremetal:
-    ; 22 MiB LIBOS3 carveout + 8 MiB base + 96 MiB client allocs
-    ; + ALIGN(96 KiB * ceil(FB / 1 GiB), 1 MiB). 12 GiB: 128, 24: 129, 48: 131 MiB.
-    ; R610's 88 MiB floor never applies: the result is always >= 126 MiB.
-    mov rax,[m1_usable_fb]
-    add rax,(1<<30)-1
-    shr rax,30
-    imul rax,rax,96<<10
-    add rax,0xfffff
-    and rax,-0x100000
-    add rax,(22+8+96)<<20
+    mov rdi,[m1_usable_fb]
+    call gsp_fw_heap_size               ; R610 heap size; keeps rsi
     mov [rsi+48],rax
     mov qword [rsi+56],0x100000         ; 1 MiB non-WPR heap
     lea rdi,[wpr_out]
@@ -763,6 +754,7 @@ ga102_run_fwsec_frts:
     mov [rdi+13*8],rax                  ; gspFwHeapOffset
     mov rdx,[wpr_out+4*8]
     sub rdx,rax
+    and rdx,-0x100000                   ; R610: ALIGN_DOWN(gspFwOffset - heapOffset, 1 MiB)
     mov [rdi+14*8],rdx                  ; gspFwHeapSize
     mov rax,[wpr_out+4*8]
     mov [rdi+15*8],rax                  ; gspFwOffset
