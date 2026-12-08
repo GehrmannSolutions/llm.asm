@@ -177,6 +177,55 @@ def test_arrays_pointers_strings():
     print("PASS 1D/2D arrays (incl. unsized local [] & nested 2D brace init), pointers, strlen/itoa/strcmp")
 
 
+def test_partial_local_initializers():
+    cases = [
+        ("int a[3] = {1}", "a[2]", 0),
+        ("unsigned char a[5] = {7}", "a[4] + a[0]", 7),
+        ('char a[5] = "hi"', "a[4] + a[2] + a[0]", 104),
+        ("int *a[3] = {0}", "a[2] == 0", 1),
+        ("int a[1024] = {9}", "a[1023] + a[0]", 9),
+    ]
+    for declaration, expression, expected in cases:
+        # A previous call dirties the entire area used by the next frame.
+        code = f"""
+        int dirty() {{ char bytes[4096]; memset(bytes, 85, 4096); return 0; }}
+        int read() {{ {declaration}; return {expression}; }}
+        int main() {{ dirty(); return read(); }}
+        """
+        rc, out, err = run_c(code)
+        assert rc == 0 and main_ret(out) == expected, (declaration, rc, out, err)
+
+    # Explicit expressions run once, and each loop execution resets the tail.
+    code = """
+    int main() {
+        int count = 0;
+        int sum = 0;
+        for (int i = 0; i < 3; i++) {
+            int a[3] = {++count};
+            sum += a[0] + a[2];
+            a[2] = 100;
+        }
+        return sum * 10 + count;
+    }
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 63, (rc, out, err)
+
+    # The VM starts a fresh execution for every callback, reusing local data.
+    code = """
+    int total = 0;
+    void on_tick() {
+        int a[3] = {1};
+        total += a[0] + a[2];
+        a[2] = 100;
+    }
+    void on_draw() { num(10, 10, total, 0x4ade80); }
+    """
+    rc, out, err = run_c(code, ticks=3)
+    assert rc == 0 and "DRAW num(10,10,3,0x4ade80)" in out, (rc, out, err)
+    print("PASS omitted local elements (int/byte/pointer/string, large array, loop, callbacks)")
+
+
 def test_interactive_calculator():
     code = r"""
     #include <os.h>
@@ -354,6 +403,7 @@ if __name__ == "__main__":
     test_control_flow_and_switch()
     test_recursion_and_forward_calls()
     test_arrays_pointers_strings()
+    test_partial_local_initializers()
     test_interactive_calculator()
     test_snake_game()
     test_diagnostics()

@@ -3569,7 +3569,9 @@ tc_parse_local_decl:
     mov edi,'}'
     lea rsi,[k_tc_err_rbrace]
     call tc_expect
-    jmp .next_decl
+    mov ebx,r14d
+    imul ebx,[rsp+24]                  ; bytes explicitly initialized
+    jmp .zero_tail
 
 .arr_str_init:
     mov r14,[tc_ival]                   ; string offset in data_buf
@@ -3594,12 +3596,41 @@ tc_parse_local_decl:
     mov edi,OP_SC
     xor esi,esi
     call tc_emit
-    cmp byte [r15+rbx],0
-    je .as_done
     inc ebx
+    cmp byte [r15+rbx-1],0
+    je .as_done
     jmp .as_lp
 .as_done:
     call tc_next
+
+.zero_tail:
+    ; Initialize omitted bytes on each execution of the declaration. Reuse
+    ; the bounded VM memset so large arrays need only seven bytecode ops.
+    cmp ebx,r12d
+    jae .next_decl
+    mov edi,OP_LEA_L
+    mov esi,[rsp+12]
+    add esi,ebx
+    call tc_emit
+    mov edi,OP_PUSH
+    xor esi,esi
+    call tc_emit
+    mov edi,OP_IMM
+    xor esi,esi
+    call tc_emit
+    mov edi,OP_PUSH
+    xor esi,esi
+    call tc_emit
+    mov edi,OP_IMM
+    mov esi,r12d
+    sub esi,ebx
+    call tc_emit
+    mov edi,OP_PUSH
+    xor esi,esi
+    call tc_emit
+    mov edi,OP_SYS
+    mov esi,(3 << 8) | SYS_MEMSET
+    call tc_emit
     jmp .next_decl
 
 .bad_init:
