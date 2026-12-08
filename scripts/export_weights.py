@@ -122,6 +122,8 @@ TOK_HEADER_SIZE = 64
 HT_BITS = 19
 HT_SIZE = 1 << HT_BITS  # 524,288 slots for 151,387 merges (load factor ~0.289)
 HT_MASK = HT_SIZE - 1
+# Bound linear probing even below capacity. Stock Qwen3 needs at most 13 probes.
+MAX_MERGE_PROBES = 128
 FIB_MULT = 0x9E3779B97F4A7C15
 
 
@@ -416,10 +418,6 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
     b2u = bytes_to_unicode()
     u2b = {v: k for k, v in b2u.items()}
 
-    # 1. byte_to_tok[256]
-    byte_to_tok = np.array([vocab[b2u[b]] for b in range(256)], dtype=np.uint32)
-
-    # 2. Raw decoded UTF-8 byte string for every token ID 0..vocab_size-1
     tok_raw = [b""] * vocab_size
     for piece, tid in vocab.items():
         if tid < vocab_size:
@@ -434,7 +432,24 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
                 if int(k) < vocab_size and not tok_raw[int(k)]:
                     tok_raw[int(k)] = v["content"].encode("utf-8")
 
-    tok_offsets = np.zeros(vocab_size + 1, dtype=np.uint32)
+    return pack_tokenizer_blob(vocab, merges, tok_raw)
+
+
+def pack_tokenizer_blob(vocab, merges, tok_raw) -> bytes:
+    """Pack byte-alphabet vocabulary, ranked merges, and decoded pieces for .asmbin."""
+    if len(merges) >= HT_SIZE:
+        raise ExportError(f"tokenizer has {len(merges)} merges; table must have an empty slot")
+
+    # 1. byte_to_tok[256]
+    b2u = bytes_to_unicode()
+    try:
+        byte_to_tok = np.array([vocab[b2u[b]] for b in range(256)], dtype="<u4")
+    except KeyError as e:
+        raise ExportError(f"tokenizer is missing byte symbol {e.args[0]!r}") from e
+
+    # 2. Raw decoded UTF-8 byte strings in token ID order
+    vocab_size = len(tok_raw)
+    tok_offsets = np.zeros(vocab_size + 1, dtype="<u4")
     chunks = []
     cur = 0
     for tid in range(vocab_size):
@@ -454,17 +469,22 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
     max_probe = 0
     total_probes = 0
     for rank, m in enumerate(merges):
-        if isinstance(m, list):
-            a, b = m[0], m[1]
-        else:
-            a, b = m.split(" ")
-        ia = vocab[a]
-        ib = vocab[b]
-        ic = vocab[a + b]
+        pair = m.split(" ") if isinstance(m, str) else m
+        if len(pair) != 2 or not all(pair):
+            raise ExportError(f"tokenizer merge {rank}: expected two nonempty pieces")
+        a, b = pair
+        try:
+            ia, ib, ic = vocab[a], vocab[b], vocab[a + b]
+        except KeyError as e:
+            raise ExportError(f"tokenizer merge {rank}: unknown piece {e.args[0]!r}") from e
         key = (ia << 32) | ib
         slot = ((key * FIB_MULT) & 0xFFFFFFFFFFFFFFFF) >> (64 - HT_BITS)
         probes = 1
         while ht_rank[slot] != 0xFFFFFFFF:
+            if ht_keys[slot] == key:
+                raise ExportError(f"tokenizer merge {rank}: duplicate pair {m!r}")
+            if probes == MAX_MERGE_PROBES:
+                raise ExportError(f"tokenizer merge {rank}: merge table probe limit ({MAX_MERGE_PROBES}) exceeded")
             slot = (slot + 1) & HT_MASK
             probes += 1
         ht_keys[slot] = key
@@ -476,7 +496,7 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
 
     print(
         f"Tokenizer: {len(merges)} merges in {HT_SIZE} slots "
-        f"(load={len(merges)/HT_SIZE:.3f}, avg_probe={total_probes/len(merges):.2f}, max_probe={max_probe}), "
+        f"(load={len(merges)/HT_SIZE:.3f}, avg_probe={total_probes/max(1, len(merges)):.2f}, max_probe={max_probe}), "
         f"tok_bytes={len(tok_bytes):,} B"
     )
 

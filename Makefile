@@ -357,11 +357,11 @@ check-all: check os-check train-check
 qwen3-8b-check:
 	python3 scripts/test_qwen3_8b_geometry.py
 
-# Exporter on fabricated checkpoints (no real weights): single file vs shards,
-# tied lm_head.weight, untied lm_head (offset 112), engine loads the result.
+# Offline exporters on fabricated checkpoints with Phase 1 loader checks.
 export-check: $(TARGET) qwen3-8b-check
 	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
 	python3 scripts/test_verify_export_qwen35.py --work $(BUILD)/verify-qwen35-test
+	python3 scripts/test_export_gguf_qwen3.py --engine $(TARGET)
 
 # --pretok against the reference tokenizer (Hugging Face `tokenizers`; skipped
 # without it) and the default against plain BPE, on a fabricated model.

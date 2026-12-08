@@ -24,6 +24,31 @@ A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-6
 
 ---
 
+## Import a Q8_0 GGUF offline
+
+Use the published [Qwen3-0.6B-Q8_0.gguf](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q8_0.gguf)
+or another compatible local GGUF. The importer needs Python and NumPy. It reads the tokenizer from the GGUF, so you do not need safetensors, a separate tokenizer file, or network access during conversion.
+
+```bash
+python3 scripts/export_gguf_qwen3.py \
+  --gguf models/Qwen3-0.6B-Q8_0.gguf \
+  --out models/qwen3-0.6b-q8_0.asmbin
+make inference
+./build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin --pretok -p "What is 17 * 23?" -n 32 -t 1
+```
+
+The importer accepts a single little endian GGUF v3 with dense Qwen3 tensors, full attention, unscaled RoPE, and the stock `gpt2` / `qwen2` byte BPE tokenizer. All matrices must be Q8_0 and all norm vectors F32. When the GGUF has `output.weight`, the importer writes a separate Q8_0 output matrix. Otherwise the head uses the embeddings.
+
+Attention and KV head counts can be scalars or arrays with the same count in every layer. If `qwen3.rope.freq_base` is absent, the base defaults to 10,000 as in llama.cpp. Any declared EOT or EOM must use one of the engine's two stop tokens: `<|im_end|>` (151645) or `<|endoftext|>` (151643).
+
+The importer copies the FP16 scale and signed weight bytes into `.asmbin` v2 rows without quantizing them again. It rejects the weight code `-128` because the engine supports `-127` through `127`. It copies F32 norms as is. The runtime uses its built-in Qwen3 chat template. Use `--pretok` for Qwen prompt splitting. The engine does not apply the GGUF chat template or text normalization.
+
+The output context defaults to the smaller of 4,096 and the GGUF context length. Set `--max-seq-len N` to choose a different limit. The engine's `-c` flag sets the context for a run, up to the limit in the file.
+
+The importer refuses merge tables that are full or require more than 128 probes to insert a merge. Invalid input and I/O errors exit with status 2 and leave an existing output file in place.
+
+For an offline check with a synthetic GGUF, run `python3 scripts/test_export_gguf_qwen3.py`. Add `--engine build/asm-llm` to exercise the loader and tokenizer. `make export-check` runs both the GGUF and safetensors checks with the engine.
+
 ## Step-by-Step Guide
 
 ### 1. Download `Qwen/Qwen3-0.6B`
