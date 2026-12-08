@@ -52,12 +52,18 @@ def main() -> int:
     target = os.path.join(out_dir, name)
 
     tensors = []  # (name, meta, shard_path, shard_data_base)
+    tensor_sources = {}
     for path in shards:
         with open(path, "rb") as f:
             (n,) = struct.unpack("<Q", f.read(8))
             header = json.loads(f.read(n))
         for name, meta in header.items():
             if name != "__metadata__":
+                if name in tensor_sources:
+                    print(f"duplicate tensor {name!r} in {tensor_sources[name]!r} and {path!r}",
+                          file=sys.stderr)
+                    return 2
+                tensor_sources[name] = path
                 tensors.append((name, meta, path, 8 + n))
 
     out_header, off = {}, 0

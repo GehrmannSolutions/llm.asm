@@ -37,6 +37,28 @@ class MergeSafetensorsTests(unittest.TestCase):
                     self.assertIn("output must not be an input shard", result.stderr)
                     self.assertEqual(shard.read_bytes(), original)
 
+    def test_rejects_duplicate_tensors_without_replacing_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second, output = (Path(tmp) / name for name in ("a", "b", "out"))
+            make_shard(first, "x", b"abc")
+            make_shard(second, "x", b"def")
+            originals = (first.read_bytes(), second.read_bytes())
+            for inputs in ((first, second), (first, first)):
+                for previous in (None, b"previous good output"):
+                    with self.subTest(inputs=inputs, previous=previous):
+                        if previous is None:
+                            output.unlink(missing_ok=True)
+                        else:
+                            output.write_bytes(previous)
+                        entries = set(Path(tmp).iterdir())
+                        result = subprocess.run([sys.executable, SCRIPT, output, *inputs],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 2)
+                        self.assertIn("duplicate tensor 'x'", result.stderr)
+                        self.assertEqual(output.read_bytes() if output.exists() else None, previous)
+                        self.assertEqual((first.read_bytes(), second.read_bytes()), originals)
+                        self.assertEqual(set(Path(tmp).iterdir()), entries)
+
     def test_merges_distinct_shards(self):
         with tempfile.TemporaryDirectory() as tmp:
             first, second, output = (Path(tmp) / name for name in ("a", "b", "out"))
