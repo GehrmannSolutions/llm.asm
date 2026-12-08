@@ -365,13 +365,17 @@ db '- patch_web_ui(find, replace) or patch_web_ui(html): edit the sandboxed :808
 db 'Standard C <os.h> API for lang="c" apps (464x664 canvas, colors 0xRRGGBB):',10
 db 'void clear(int rgb);',10
 db 'void rect(int x,int y,int w,int h,int rgb);',10
-db 'void box(int x,int y,int w,int h,int fill,int border);',10
+db 'void box(int x,int y,int w,int h,int fill,int border); // paints fill (0 = black, never transparent), then the border: draw a box before what goes inside it',10
 db 'void text(int x,int y,char *s,int rgb);  // 8x8',10
 db 'void text2(int x,int y,char *s,int rgb); // 16x16',10
 db 'void num(int x,int y,int v,int rgb);     // 8x8 int',10
 db 'void num2(int x,int y,int v,int rgb);    // 16x16 int',10
 db 'int strlen(char *s); char *itoa(int v,char *buf); int abs(int x); int rand(); int strcmp(char *a,char *b); char *strcpy(char *d,char *s);',10
-db 'int win_w(); int win_h(); int time_ms(); int gpu_temp(); int vram_used(); int vram_total(); int last_tps();',10
+db 'int win_w(); int win_h(); int time_ms();',10
+db 'int gpu_temp();    // degrees C',10
+db 'int vram_used();   // MiB (not bytes)',10
+db 'int vram_total();  // MiB (not bytes)',10
+db 'int last_tps();    // tokens/s of the last reply',10
 db 'Callbacks: void on_init(), void on_key(int k), void on_tick(), void on_draw().',10
 db 'Keys: ASCII (0-9, + - * / = c, 13=Enter, 8=BS), 0x81=Up,0x82=Down,0x83=Left,0x84=Right.',10
 db 'Example C app:',10
