@@ -171,7 +171,7 @@ None of these sites is tied to a fault seen here. With the changes, `Qwen3-4B-Q4
 
 ```sh
 cd 00-engine
-make TARGET=nvidia-gb20x                      # asm-llm-gpu-os fails on NASM 3.01, see below
+make TARGET=nvidia-gb20x
 make -C kernels/sm86/dense test-hello SASS_DEFINES=-DSASS_SM120
 make -C kernels/sm86/dense/q4k SASS_DEFINES=-DSASS_SM120
 kernels/sm86/dense/q4k/build/test_q4k_bench --gpu 0 --test-only --gguf Qwen3-4B-Q4_K_M.gguf
@@ -190,7 +190,7 @@ python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench --sm
 
 ### Live RTX 5090 Results
 
-- **Static binaries:** `asm-llm-gpu`, `asm-llm-server`, `llm-asm`, `multi-arch`, `qwen35`: no `INTERP`, `GNU_STACK` `RW`. `asm-llm-gpu-os` does not build on NASM 3.01 (`pid1_gpu_os.asm:2398: indirect address displacements cannot be RIP-relative`), the same error `PORTING_SM89.md` records on NASM 2.16. Not caused by this port.
+- **Static binaries:** `asm-llm-gpu`, `asm-llm-server`, `llm-asm`, `multi-arch`, `qwen35`, `asm-llm-gpu-os`: no `INTERP`, `GNU_STACK` `RW`.
 - **`nvdisasm -b SM120`:** 0 errors over the dense pack (16,864 slots). `audit_sass.py --sm120`: 62 dense and 15 q4k kernels, zero illegal stall/yield slots, zero XU write-barrier reuses, zero late register reads. `tools/sass-toolchain/sass.py` does not know SM120 yet, so `make verify-sass TARGET=nvidia-gb20x` is not available.
 - **`test_hello`:** 256/256 threads and the DMA roundtrip pass.
 - **`q4k/test_q4k_bench --test-only`:** 33/33 pass against the FP64 CPU reference (25 synthetic, 8 real `Qwen3-4B-Q4_K_M` tensors). Decode GEMV errors match the RTX 3090 table in `q4k/README.md` (for example `k_matvec_q4_k` `max_abs` `0.000019` / `0.000031`).
