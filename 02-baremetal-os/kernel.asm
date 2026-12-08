@@ -17,6 +17,18 @@ default rel
 %include "isa.inc"
 %include "uefi_handoff.inc"
 
+%ifndef FAST_Q8
+%define FAST_Q8 1
+%endif
+%ifndef SSE2
+%define SSE2 0
+%endif
+%ifdef QWEN35
+%define REPORT_MODEL_ERROR
+%elif !SSE2 && (AVX1 || FAST_Q8 == 0)
+%define REPORT_MODEL_ERROR
+%endif
+
 %ifndef MAX_CHAT_SESSIONS
 %define MAX_CHAT_SESSIONS 1
 %endif
@@ -89,7 +101,7 @@ extern highmem_alloc_test
 extern smp_init
 extern tp_shutdown
 extern model_init
-%ifdef QWEN35
+%ifdef REPORT_MODEL_ERROR
 extern g_model_err
 %endif
 extern transformer_forward
@@ -130,9 +142,6 @@ extern write_u64
 extern write_f64_2dp
 extern write_hex64_raw
 
-%ifndef SSE2
-%define SSE2 0
-%endif
 %if SSE2
 %include "sse2_compat.inc"
 %endif
@@ -913,7 +922,7 @@ kernel_main:
     jmp     .fatal
 .err_model:
     lea     rdi, [rel msg_err_model]
-%ifdef QWEN35
+%ifdef REPORT_MODEL_ERROR
     cmp     rax, -5                     ; unsupported or damaged model: model_check's own line
     jne     .fatal
     mov     rdi, [rel g_model_err]

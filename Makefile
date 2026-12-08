@@ -207,26 +207,31 @@ $(TARGET): $(P1_OBJS)
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
 
-$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
+$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD) q4-build-guard
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(TEST_Q4): $(TEST_Q4_OBJS) | q4-avx-guard
+$(TEST_Q4): $(TEST_Q4_OBJS) | q4-build-guard
 	$(LD) $(LDFLAGS) $(TEST_Q4_OBJS) -o $@
 
-.PHONY: q4-avx-guard
-q4-avx-guard:
-	@test "$(AVX1)" != 1 -a "$(SSE2)" != 1 || { echo "test-q4 has no AVX1/SSE2 build (Q4 kernels need AVX2+FMA+F16C)" >&2; exit 2; }
+.PHONY: q4-build-guard
+q4-build-guard:
+	@test "$(SSE2)" != 1 || { echo "test-q4 has no SSE2 build" >&2; exit 2; }
+	@test "$(FAST_Q8)" = 1 || { echo "test-q4 requires FAST_Q8=1" >&2; exit 2; }
 
-test-q4: $(TEST_Q4)
-	python3 scripts/test_q4.py --bin $(TEST_Q4)
+test-q4: q4-build-guard $(TEST_Q4)
+	python3 scripts/test_q4.py --bin $(TEST_Q4) $(if $(filter 1,$(AVX1)),--avx1)
 
 # Batched Q8_0 matmul vs the 1-token kernel at 15/16/17 rows x tokens
 # (q8r_vnni_range's tile edges on AVX-512 VNNI CPUs, AVX2 elsewhere)
-$(BUILD)/test_q8r.o: $(P1_DIR)/test_q8r.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
+$(BUILD)/test_q8r.o: $(P1_DIR)/test_q8r.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q8r-avx-guard
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(TEST_Q8R): $(TEST_Q8R_OBJS) | q4-avx-guard
+$(TEST_Q8R): $(TEST_Q8R_OBJS) | q8r-avx-guard
 	$(LD) $(LDFLAGS) $(TEST_Q8R_OBJS) -o $@
+
+.PHONY: q8r-avx-guard
+q8r-avx-guard:
+	@test "$(AVX1)" != 1 -a "$(SSE2)" != 1 -a "$(FAST_Q8)" = 1 || { echo "test-q8r requires the AVX2 FAST_Q8=1 build" >&2; exit 2; }
 
 test-q8r: $(TEST_Q8R)
 	python3 scripts/test_q8r.py --bin $(TEST_Q8R)

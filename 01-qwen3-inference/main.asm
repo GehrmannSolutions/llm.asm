@@ -11,6 +11,10 @@ default rel
 %include "constants.inc"
 %include "isa.inc"
 
+%ifndef FAST_Q8
+%define FAST_Q8 1
+%endif
+
 extern g_ctx
 extern sys_openat_wr
 extern sys_close
@@ -1158,7 +1162,11 @@ msg_err_cpu:    db "error: CPU lacks AVX2, FMA or F16C support", 10, 0
 %endif
 msg_usage:
 %if AVX1
+%if FAST_Q8
+    db "asm-llm (pure x86-64 AVX1 Qwen3 Q8_0/Q4_0, zero libc)", 10
+%else
     db "asm-llm (pure x86-64 AVX1 Qwen3-0.6B Q8_0, zero libc)", 10
+%endif
 %else
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
 %endif
