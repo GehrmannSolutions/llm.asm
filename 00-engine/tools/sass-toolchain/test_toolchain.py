@@ -117,12 +117,15 @@ class CodecTests(unittest.TestCase):
             "ERRBAR | stall=6",
             "CCTL.IVALL | stall=6",
             "F2F.F16.F32 R28, R28 | wr=0 stall=1",
+            "F2I.TRUNC.NTZ R19, R30 | wr=0 stall=1",
         ])
         code = assemble(src, arch="SM70")
         text = "\n".join(i.text("SM70") for i in instructions(code, arch="SM70"))
         self.assertEqual(assemble(text, arch="SM70"), code)
         with self.assertRaises(ValueError):
             assemble("HMMA.884.F32.F32.STEP0 R64, R0.ROW, R16.COL, R64", arch="SM86")
+        with self.assertRaises(ValueError):
+            assemble("F2I.TRUNC.NTZ R19, R30", arch="SM86")
         with self.assertRaises(ValueError):
             assemble("IMMA.16832.S8.S8 R16, R8.ROW, R4.COL, RZ", arch="SM70")
 

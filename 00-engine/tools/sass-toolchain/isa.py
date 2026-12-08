@@ -204,6 +204,7 @@ form("SEL", 0x0807, 0, "{D}, {A}, {I}, {Q}")
 
 # Volta SM70 forms (verified against CUDA 12.9.2 ptxas / nvdisasm -b SM70)
 form("F2F.F16.F32", 0x0304, 0x00200800, "{D}, {B}", arches=("SM70",))
+form("F2I.TRUNC.NTZ", 0x0305, 0x0020f100, "{D}, {B}", arches=("SM70",))
 for half, hi in enumerate((0x4800, 0x4c00)):
     form("HADD2.F32", 0xa00000ff00000230, hi, "{D}, {A}" + f".H{half}_H{half}, -RZ.H0_H0", arches=("SM70",))
 for step in range(4):
