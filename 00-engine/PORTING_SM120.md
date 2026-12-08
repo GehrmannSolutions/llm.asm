@@ -90,7 +90,7 @@ ptxas 13.1 emits `bar.sync 0` as `BAR.SYNC.DEFER_BLOCKING 0x0` for both `sm_86` 
 On SM120 the K-quant `HMMA` tiles set read barrier 3, and the first operand reload of each group waits on it. This came from reading NVIDIA's SM100 register tables, as shipped in Mesa NAK (`src/nouveau/compiler/latencies/sm100/reg_war.csv`), as requiring it. That reading was wrong. Rows are writers and columns are readers (the `imad_wide_read_*` rows are all `none`), and the `hmma` reader column is `1` for every writer. The `1 & sb` cells sit under the `branch`, `dmma`, `decoupled` and `decoupled_agu` reader columns, which is the rule in 3.8. The waits stay. They did not change the failure rate in 3.4.
 
 Checked and not a problem, all against ptxas sm_120 output:
-- `ISETP` -> `@P BRA` at 13 cycles (ptxas uses as few as 8).
+- `ISETP` -> `@P BRA` at 13 cycles, the ptxas minimum (3.9).
 - `F2FP` -> `HMMA` operand at 7 or more cycles, and `LOP3` -> `IMMA` at 7 (the pad in 3.2 covers the one site below 7).
 - No fixed-latency write lands on an `HMMA` operand within 36 cycles of the read.
 
@@ -155,6 +155,24 @@ Each site now sets a read barrier on the reader and waits on it at the first wri
 
 None of these sites is tied to a fault seen here. With the changes, `Qwen3-4B-Q4_K_M` gives 0 faults in 4,000 prefills of the 429-token prompt and 4,000 of the 779-token prompt, one token throughout, and the section 5 suite gives the same output hashes as before on every determinism and repeat prompt. pp512 and tg128 do not change (three interleaved rounds, all within 0.2%).
 
+### 3.9 A guarded instruction needs 13 cycles after the `ISETP` that sets its predicate
+
+A guarded instruction does not wait for its predicate. If a warp issues `@P X` 11 or fewer cycles after the `ISETP` that writes `P` (12 or fewer for a guarded `LDG`), `X` runs under the old value of `P`. The `ISETP`'s write still lands: a later read of `P` as a `SEL` source sees the new value. ptxas sm_120 never issues a guard sooner than 13 cycles after an `ISETP` or `FSETP` (14 sites checked), and Mesa NAK's SM100 table (`latencies/sm100/pred_raw.csv`, `guard` row) gives 13 for every ALU and FMA writer. Keep 13.
+
+The stall count sets only the minimum distance. Four warps per SMSP leave a `BAR.SYNC` together, and the scheduler holds each one for a different number of cycles. Below 13, whether a warp reads the old value depends on that warp, on the yield bit and pipe of the instruction ahead of the guard, and on the code address. That looks like layout-dependent nondeterminism. Within one build it is nearly fixed per warp: in one layout warps 4, 5, 12 and 13 misread every time and warps 0, 1, 8 and 9 never did.
+
+The first split-KV decode attention (section 5, "Decode attention") picked `65536 / splits` in the kernel: `ISETP` on `splits - 1` into `P4`, `P5`, `P6`, then `@P4`, `@P5` and `@P6 IMAD.MOV.U32 R94` eight cycles later. The previous `P4` (this head stores K/V) is true for one head in four on `Qwen3-4B-Q4_K_M`. At one split some of those warps took half the chunk, left timesteps out, and greedy tokens changed from run to run. `Qwen3-4B-Q4_K_M`, 19-sentence prompt (275 tokens, one split), each warp storing its `R94`:
+
+| Variant | Runs that give the previous commit's tokens | Warps with a wrong `R94` |
+|---|---|---|
+| As written | 8-17/20 | rate changes with layout, up to 180,000 per run |
+| `P4`-`P6` cleared just before the `ISETP`s, 5 layouts | 20/20 each | 0 |
+| `P4`-`P6` set just before the `ISETP`s | 0/20 | every head |
+| Guards 12 or more cycles after their `ISETP` (stall change only), 3 layouts | 50/50 | 0 |
+| Guards 13 or more cycles after, `NOP` at each of 10 positions or the kernel moved by 16-128 B | 20/20 each | 0 |
+
+Clock reads (`CS2R.32 SR_CLOCKLO`) just before the `ISETP` and just before the guarded `MOV` give each warp's real distance. With `P4`-`P6` set beforehand, every warp at 9-11 cycles read the old value (5,373,708 of 5,373,708) and none at 12 or more did (0 of 22,495,476). A masked tail for the four-timestep loop (`@P4`-`@P6 LDG` of K at 10, 11 and 12 cycles) was dropped earlier for breaking parity. It failed the same way: in a warp's first iteration the old predicates skipped real K loads. With the guards at 13, or with `P4`-`P6` set true beforehand, it gives one hash and passes parity. At 12 it still fails. The kernel now takes `chunk` from `gpu_forward` (state `+28`), and every guard in the split code is 13 or more cycles after its `ISETP`.
+
 ---
 
 ## 4. QMD v05_00 Design
@@ -176,6 +194,7 @@ make -C kernels/sm86/dense test-hello SASS_DEFINES=-DSASS_SM120
 make -C kernels/sm86/dense/q4k SASS_DEFINES=-DSASS_SM120
 kernels/sm86/dense/q4k/build/test_q4k_bench --gpu 0 --test-only --gguf Qwen3-4B-Q4_K_M.gguf
 make -C kernels/sm86/dense test-prefill-repeat SASS_DEFINES=-DSASS_SM120 MODEL=Qwen3-4B-Q4_K_M.gguf  # smoke test for 3.4-3.7, ~80 s
+make -C kernels/sm86/dense test-fusion SASS_DEFINES=-DSASS_SM120  # decode fusions vs the unfused path
 cd kernels/sm86/dense
 python3 verify_gguf.py Qwen3-0.6B-Q8_0.gguf <llama.cpp>/build/bin --engine ../../../bin/asm-llm-gpu --long
 python3 verify_gguf.py Qwen3-0.6B-Q8_0.gguf <llama.cpp>/build/bin --engine ../../../bin/asm-llm-gpu --only sampling
@@ -193,9 +212,10 @@ python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench --sm
 - **Static binaries:** `asm-llm-gpu`, `asm-llm-server`, `llm-asm`, `multi-arch`, `qwen35`, `asm-llm-gpu-os`: no `INTERP`, `GNU_STACK` `RW`.
 - **`nvdisasm -b SM120`:** 0 errors over the dense pack (16,864 slots). `audit_sass.py --sm120`: 62 dense and 15 q4k kernels, zero illegal stall/yield slots, zero XU write-barrier reuses, zero late register reads. `tools/sass-toolchain/sass.py` does not know SM120 yet, so `make verify-sass TARGET=nvidia-gb20x` is not available.
 - **`test_hello`:** 256/256 threads and the DMA roundtrip pass.
+- **`test_fusion`:** 109/109 pass. It runs the fused decode kernels below on synthetic data and compares each intermediate with the unfused path. `k_matvec_swiglu_q4_k_q8_1` with its Q8_1 output against the same matvec followed by `k_quant_q8_1_vec`, in `gpu_model.asm`'s buffer layout, at D x H = 1024 x 512, 8192 x 4096 and 2560 x 1280 (H < D: the loader accepts it, no shipped model has it) and 1024 x 3072 and 2560 x 9728: the post-norm input bytes are unchanged, and the gate output, Q8_1 bytes and block counters match exactly. Split-KV attention (`k_fused_qk_rope_gqa_f16` with QK norm and `_bias_f16` with Qwen2's QKV bias, no norm) at 2, 4 and 8 splits against one split, on the heads of `Qwen3-0.6B` (16 / 8 KV), `Qwen3-4B` (32 / 8) and `Qwen2-0.5B` (14 / 2), at 13 positions from 1 to 4,001 that give empty, short and odd-length last splits: `att_out` within 4.8e-7 of one split (limit 1e-4), the Q8_1 output of every run identical to `k_quant_q8_1_vec` on its own `att_out`, the FP16 K/V rows stored at `pos` identical, and the head counters back at zero. With the SwiGLU output put back at `+H` (a test-only variant), the three H < D shapes fail: 604, 4,873 and 1,517 input bytes overwritten.
 - **`q4k/test_q4k_bench --test-only`:** 33/33 pass against the FP64 CPU reference (25 synthetic, 8 real `Qwen3-4B-Q4_K_M` tensors). Decode GEMV errors match the RTX 3090 table in `q4k/README.md` (for example `k_matvec_q4_k` `max_abs` `0.000019` / `0.000031`).
 - **`verify_gguf.py` on `Qwen3-0.6B-Q8_0`** (llama.cpp `45b8962` CPU build as reference): token parity with `llama-tokenize` (7 prompts); `"The capital of France is **Paris**."` token-identical to `llama-cli` in all four modes (`--kv-fp16`/`--kv-fp32`, batched/`--pp-serial`); incremental chat 3/3; needle at 4,115 and 8,210 tokens; seeded sampling; warp greedy prefix 32/32. 0 Xid.
-- **`verify_gguf.py` on Q4_K_M:** `Qwen3-0.6B-Q4_K_M` passes parity, incremental, both needles and sampling. Its warp check stops at a greedy prefix below 32. `Qwen3-4B-Q4_K_M` passes sampling, and its batched parity check fails at token 5 (`Paris.` vs `**Paris**.`; `--pp-serial` matches). Across the five Q4_K splits from `llama-cli` (parity and warp prompts, batched and serial), the engine's token is llama.cpp's top-1 or top-2, with the top two 0.10 to 0.69 nats apart. In 4 of the 5 the engine picks `llama-server`'s top-1, which there disagrees with `llama-cli`: llama.cpp's batched and token-by-token paths split at the same token.
+- **`verify_gguf.py` on Q4_K_M:** `Qwen3-0.6B-Q4_K_M` passes parity, incremental, both needles and sampling. Its warp check stops at a greedy prefix below 32, and so does `Qwen3-4B-Q4_K_M`'s. `Qwen3-4B-Q4_K_M` passes sampling, and its batched parity check fails at token 5 (`Paris.` vs `**Paris**.`; `--pp-serial` matches). Across the five Q4_K splits from `llama-cli` (parity and warp prompts, batched and serial), the engine's token is llama.cpp's top-1 or top-2, with the top two 0.10 to 0.69 nats apart. In 4 of the 5 the engine picks `llama-server`'s top-1, which there disagrees with `llama-cli`: llama.cpp's batched and token-by-token paths split at the same token.
 - **Determinism:** greedy token IDs over 64 tokens, `--kv-fp16`, on four prompts: the short and primes prompts from `kernels/sm86/dense/README.md`, a 41-token CPU-pipeline prompt, and a 779-token prompt (55 sentences; prefill chunks of 512 + 267). 10/10 batched + 2/2 `--pp-serial` runs identical on `Qwen3-0.6B-Q8_0`, `Qwen3-0.6B-Q4_K_M` and `Qwen3-4B-Q4_K_M`. These four prompts never caught the 3.4/3.6 failure; the 25-sentence prompt does. With 3.4 to 3.6 in place, `Qwen3-4B-Q4_K_M` on the 19-, 25- and 55-sentence prompts gives one token stream in 160/160 runs each, 0 Xid.
 - **Batched vs `--pp-serial`:** on 3 of those 4 prompts the greedy streams split at token 21, 0 and 26. At each split, llama.cpp's own top two candidates are 0.13, 0.03 and 0.02 nats apart, and batched picks llama's top-1 in 2 of 3. At the token-21 split, llama.cpp's CPU backend picks the batched token and its CUDA backend picks the serial one. These are near-ties between Q8 activations and FP32, not an SM120 fault. Not checked on an RTX 3090.
 - **Against llama.cpp CUDA:** the `verify_gguf.py` parity and warp checks also pass with the `build-cuda` llama.cpp tools.
@@ -204,13 +224,41 @@ python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench --sm
 
 `asm-llm-gpu --kv-fp16 --bench-pp 512 --bench-tg 128`, median of three runs (they agree within 0.7%). Reference: llama.cpp `45b8962` CUDA build (`-DCMAKE_CUDA_ARCHITECTURES=120`), `llama-bench -ngl 99 -p 512 -n 128 -r 3`, same GPU.
 
-| Model | `asm-llm-gpu` pp512 | llama.cpp pp512 | `asm-llm-gpu` tg128 | llama.cpp tg128 |
+| Model | `asm-llm-gpu` pp512 | llama.cpp pp512 | `asm-llm-gpu` tg128 | llama.cpp tg128 (depth 0 / 512) |
 |---|---|---|---|---|
-| `Qwen3-0.6B-Q8_0` | 63,206 | 68,518 ± 5,263 | 593.6 | 947.0 ± 2.2 |
-| `Qwen3-0.6B-Q4_K_M` | 54,099 | 66,159 ± 5,882 | 487.0 | 1,024.0 ± 2.7 |
-| `Qwen3-4B-Q4_K_M` | 17,109 | 22,785 ± 673 | 259.0 | 391.5 ± 0.5 |
+| `Qwen3-0.6B-Q8_0` | 63,206 | 68,518 ± 5,263 | 717.8 | 947.0 ± 2.2 / 910.2 ± 4.1 |
+| `Qwen3-0.6B-Q4_K_M` | 54,099 | 66,159 ± 5,882 | 648.3 | 1,024.0 ± 2.7 / 987.0 ± 3.5 |
+| `Qwen3-4B-Q4_K_M` | 17,109 | 22,785 ± 673 | 331.0 | 391.5 ± 0.5 / 379.2 ± 0.6 |
 
-On the RTX 3090 this engine beats llama.cpp CUDA. On the 5090 it reaches 75-92% of llama.cpp on pp512 and 47-66% on tg128. The pp512 gain over the first port (21k on 0.6B Q8_0) is host-side: v05 shadows built in cached memory (`773f55f`) and copied with 32-byte moves. The kernels are not tuned. Tile selectors and grid sizes still target 82 SMs (GB202 has 170), and the schedules are SM86 schedules with only the pads they need to be correct. The perf banner still reads "RTX 3090, pure SM86 SASS".
+On the RTX 3090 this engine beats llama.cpp CUDA. On the 5090 it reaches 75-92% of llama.cpp on pp512. `--bench-tg` decodes after the 512-token prefill, so its fair reference is llama.cpp's tg128 at depth 512 (`llama-bench -fa 1 -ctk f16 -ctv f16 -d 512`): 79%, 66% and 87%. The tg128 column was 593.6, 487.0 and 259.0 before the decode changes below. The pp512 gain over the first port (21k on 0.6B Q8_0) is host-side: v05 shadows built in cached memory (`773f55f`) and copied with 32-byte moves. Apart from decode attention (below), the kernels are not tuned. Tile selectors and grid sizes still target 82 SMs (GB202 has 170), and the schedules are SM86 schedules with only the pads they need to be correct. The perf banner still reads "RTX 3090, pure SM86 SASS".
+
+### Decode attention
+
+Five SM120-only changes to `k_fused_qk_rope_gqa*_f16` (FP16 cache), plus one to the SwiGLU matvec that moves the same column. SM86 bytes do not change. tg128, median of three interleaved rounds per step:
+
+| Step | `Qwen3-0.6B-Q8_0` | `Qwen3-0.6B-Q4_K_M` | `Qwen3-4B-Q4_K_M` |
+|---|---|---|---|
+| Before | 590.7 | 483.5 | 258.2 |
+| Four timesteps in flight | 709.9 | 567.1 | 286.3 |
+| Constants before the `sin` load | 711.8 | 568.4 | 286.7 |
+| Q8_1 output for a K-quant O-proj | 712.3 | 604.8 | 302.4 |
+| SwiGLU Q8_1 output for the down-proj (FFN) | 711.9 | 631.5 | 323.6 |
+| `V_cur` loaded with `K` | 715.0 | 633.6 | 324.2 |
+| KV range split across CTAs | 717.8 | 648.3 | 331.0 |
+
+The last three rows come from one session, in which the previous row measured 712.4, 604.8 and 302.3. The split pays off with depth. tg128 after a `--bench-pp` prefill of that depth, mean of two interleaved rounds, before and after the split:
+
+| Depth | `Qwen3-0.6B-Q8_0` | `Qwen3-0.6B-Q4_K_M` | `Qwen3-4B-Q4_K_M` |
+|---|---|---|---|
+| 1,920 | 570.1 -> 678.9 | 516.0 -> 619.1 | 282.1 -> 316.1 |
+| 4,000 | 438.6 -> 631.0 | 406.2 -> 579.0 | 237.0 -> 296.7 |
+
+- Each warp handles timesteps t, t+16, t+32 and t+48 per iteration, with the four dot reductions and the `EX2`s interleaved; the old loop finishes the rest. Registers go from 48 to 96. The summation order changes, so some Q4_K_M greedy continuations change after tens of tokens. Against llama.cpp on the four determinism prompts the matched prefixes are unchanged except one `Qwen3-0.6B-Q4_K_M` batched prompt (36 to 28 tokens).
+- On SM120 `S_MOV_C0` is an `LDC` plus a `NOP` waiting on scoreboard 5, which the `sin` table `LDG` also sets. The QK-norm constants now load before the table loads, so the norm no longer waits for a global load it does not need.
+- With a K-quant O-projection, warp 0 of each head quantizes its 128 outputs to Q8_1 with `k_quant_q8_1_vec`'s layout, summation order and rounding, and the graph drops that node (72 to 36 `k_quant_q8_1_vec` launches per token on `Qwen3-4B-Q4_K_M`). Output is bit-identical.
+- Not attention: `k_matvec_swiglu_q4_k_q8_1` quantizes its output for the down-projection the same way. The last CTA of each 32-row block, found with an `ATOMG.INC` counter, reloads the block and quantizes it. It writes the block after the D-wide post-norm input it reads (`PX_Q8 + D`, `PX_SC + D/4`), since other CTAs of the same launch may still be reading that input. Decode on the Q4_K_M models then runs no `k_quant_q8_1_vec` (36 to 0 per token on `Qwen3-4B-Q4_K_M`). Output is bit-identical.
+- Warp 1 issues its two `V` loads with its `K` loads, before the K-norm and RoPE, instead of after them. Output is bit-identical.
+- `gpu_forward` picks a power-of-two split count per token: at most 8, with heads x splits <= 128 and heads x splits x 8 <= pos. It writes the count and the per-split chunk of past timesteps to the state block, and rewrites the attention grids when the count changes. Each CTA takes one chunk, and the last CTA of each head (an `ATOMG.INC` counter) merges the partial softmax states in split order, so the result does not depend on which CTA finishes last. Splits start at depth 256 on `Qwen3-0.6B` and 512 on `Qwen3-4B`. Past that depth the summation order changes, so some greedy continuations change (of the four determinism prompts, the 779-token one on the Q4_K_M models). 3.9 explains why the chunk comes from the host.
 
 ---
 
@@ -219,5 +267,5 @@ On the RTX 3090 this engine beats llama.cpp CUDA. On the 5090 it reaches 75-92% 
 1. Two untested ways to drop the `CCTL.IVALL` in 3.6: a latch pair (`ARRIVE_AT_LATCH_*` on the parent, `WAIT_ON_LATCH_*` + `LATCH_ACQUIRE_INVALIDATE_*` on the child, as CUDA programmatic dependent launch sets them), or ending the chain before the affected GEMMs and sending `INVALIDATE_SHADER_CACHES` from the pushbuffer, as NVK and tinygrad do.
 1. `sass.py`: SM120 forms (URZ width, `BRA`, `VIMNMX`, `LDC`) and an SM120 latency model in `hazards.py`, so `make verify-sass TARGET=nvidia-gb20x` works.
 2. `qwen35-moe` and `multi-arch` packs: same `SASS_DEFINES` route plus a latency audit.
-3. Performance: retune tile selection and grids for 170 SMs, then profile decode against llama.cpp.
+3. Performance: retune tile selection and grids for 170 SMs.
 4. Bare-metal `baremetal/drivers/nvidia_gb20x/`: GSP-FMC boot, `0xCEC0`/`0xCAB5`, QMD v05_00.

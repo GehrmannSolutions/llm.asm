@@ -272,6 +272,44 @@
     dq (0x0000000002000000 | (%1))
 %endmacro
 
+; SM120 only, encodings taken from sm_120 ptxas 13.1 output.
+; fence.acq_rel.gpu without its trailing CCTL.IVALL: MEMBAR.ALL.GPU, ERRBAR, CGAERRBAR.
+%macro S_MEMBAR_ALL_GPU 0-1 CTRL_ALU(6)
+    dq 0x0000000000007992
+    dq (0x000000000000a000 | (%1))
+%endmacro
+
+%macro S_ERRBAR 0-1 CTRL_YLD(0)
+    dq 0x00000000000079ab
+    dq (%1)
+%endmacro
+
+%macro S_CGAERRBAR 0-1 CTRL_ALU(6)
+    dq 0x00000000000075ab
+    dq (%1)
+%endmacro
+
+; S_ATOMG_E_INC_STRONG_GPU Rd, Ra64, Rb, ctrl [, pred]  (atom.global.inc.u32:
+; Rd = [Ra]; [Ra] = (Rd >= Rb) ? 0 : Rd + 1, at L2; variable latency -> set wr_bar)
+%macro S_ATOMG_E_INC_STRONG_GPU 4-5 PRED_PT
+    dq (0x80000000000009a8 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 255) << 32))
+    dq (0x00000000099ef100 | S_URZ | (%4))
+%endmacro
+
+; S_LDG_E_STRONG_GPU Rd, Ra64, imm24, ctrl [, pred]  (ld.relaxed.gpu: served by L2, not L1)
+%macro S_LDG_E_STRONG_GPU 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1ef900 | (%4))
+%endmacro
+%macro S_LDG_E_64_STRONG_GPU 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1efb00 | (%4))
+%endmacro
+%macro S_LDG_E_128_STRONG_GPU 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1efd00 | (%4))
+%endmacro
+
 ; S_EXIT [pred, ctrl]
 %macro S_EXIT 0-2 PRED_PT, CTRL_ALU(5)
     dq (0x094d | (((%1) & 15) << 12))

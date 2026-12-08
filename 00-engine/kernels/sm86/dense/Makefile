@@ -21,7 +21,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prefill-repeat FORCE
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prefill-repeat test-fusion FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -86,6 +86,13 @@ test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm
 	$(LD) $(LDFLAGS) -o $(BUILD)/test_hello $(BUILD)/nvrm.o $(BUILD)/test_hello.o
 	$(BUILD)/test_hello
+
+# SM120 decode fusions against the unfused path on synthetic data (RTX 50xx), a few seconds:
+#   make test-fusion SASS_DEFINES=-DSASS_SM120 [GPU=0]
+test-fusion: $(BUILD)/nvrm.o $(BUILD)/kernels_sm86.o $(BUILD)/syscalls.o | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_fusion.o test_fusion.asm
+	$(LD) $(LDFLAGS) -o $(BUILD)/test_fusion $(BUILD)/nvrm.o $(BUILD)/kernels_sm86.o $(BUILD)/syscalls.o $(BUILD)/test_fusion.o
+	$(BUILD)/test_fusion $(GPU)
 
 # GPU smoke test: repeats the prompts behind PORTING_SM120.md 3.4-3.7, about 80 seconds:
 #   make test-prefill-repeat SASS_DEFINES=-DSASS_SM120 MODEL=Qwen3-4B-Q4_K_M.gguf [RUNS=40 TURNS=1000]
