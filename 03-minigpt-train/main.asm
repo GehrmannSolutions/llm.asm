@@ -132,7 +132,7 @@ _start:
     %%next:
     %endmacro
 
-    %macro MATCH_VAL_U64 2
+    %macro MATCH_VAL_U64 2-3 0
         mov     rdi, r14
         lea     rsi, [rel %1]
         call    str_eq
@@ -144,11 +144,14 @@ _start:
         mov     rdi, [r13 + rbx*8]
         call    parse_u64
         mov     %2, rax
+        %if %3
+            mov byte [rel opt_train_args], 1
+        %endif
         jmp     .arg_next
     %%next:
     %endmacro
 
-    %macro MATCH_VAL_F32 2
+    %macro MATCH_VAL_F32 2-3 0
         mov     rdi, r14
         lea     rsi, [rel %1]
         call    str_eq
@@ -161,6 +164,9 @@ _start:
         call    parse_f32_sci
         jc      .err_float
         vmovss  %2, xmm0
+        %if %3
+            mov byte [rel opt_train_args], 1
+        %endif
         jmp     .arg_next
     %%next:
     %endmacro
@@ -168,32 +174,42 @@ _start:
     MATCH_VAL_STR flg_data,          [rel opt_data]
     MATCH_VAL_STR flg_save,          [rel opt_save]
     MATCH_VAL_STR flg_load,          [rel opt_load]
+    MATCH_VAL_STR flg_resume,        [rel opt_resume]
+    MATCH_VAL_STR flg_stop_after,    [rel opt_stop_after]
     MATCH_VAL_STR flg_prompt,        [rel opt_prompt]
     MATCH_VAL_STR flg_dump_debug,    [rel opt_dump_debug]
 
-    MATCH_VAL_U64 flg_steps,         [rbp + TRN_STEPS]
-    MATCH_VAL_U64 flg_batch,         [rbp + TRN_BATCH]
-    MATCH_VAL_U64 flg_seq,           [rbp + TRN_SEQ]
-    MATCH_VAL_U64 flg_dim,           [rbp + TRN_DIM]
-    MATCH_VAL_U64 flg_layers,        [rbp + TRN_LAYERS]
-    MATCH_VAL_U64 flg_heads,         [rbp + TRN_HEADS]
-    MATCH_VAL_U64 flg_hidden,        [rbp + TRN_HIDDEN]
-    MATCH_VAL_U64 flg_warmup,        [rbp + TRN_WARMUP]
-    MATCH_VAL_U64 flg_t,             [rel opt_threads]
-    MATCH_VAL_U64 flg_seed,          [rel opt_seed]
+    MATCH_VAL_U64 flg_steps,         [rbp + TRN_STEPS], 1
+    MATCH_VAL_U64 flg_batch,         [rbp + TRN_BATCH], 1
+    MATCH_VAL_U64 flg_seq,           [rbp + TRN_SEQ], 1
+    MATCH_VAL_U64 flg_dim,           [rbp + TRN_DIM], 1
+    MATCH_VAL_U64 flg_layers,        [rbp + TRN_LAYERS], 1
+    MATCH_VAL_U64 flg_heads,         [rbp + TRN_HEADS], 1
+    MATCH_VAL_U64 flg_hidden,        [rbp + TRN_HIDDEN], 1
+    MATCH_VAL_U64 flg_warmup,        [rbp + TRN_WARMUP], 1
+    MATCH_VAL_U64 flg_t,             [rel opt_threads], 1
+    MATCH_VAL_U64 flg_seed,          [rel opt_seed], 1
     MATCH_VAL_U64 flg_eval_every,    [rel opt_eval_every]
     MATCH_VAL_U64 flg_eval_batches,  [rel opt_eval_batches]
     MATCH_VAL_U64 flg_log_every,     [rel opt_log_every]
     MATCH_VAL_U64 flg_sample_every,  [rel opt_sample_every]
     MATCH_VAL_U64 flg_sample_tokens, [rel opt_sample_tokens]
 
-    MATCH_VAL_F32 flg_lr,            [rbp + TRN_LR_MAX]
-    MATCH_VAL_F32 flg_wd,            [rbp + TRN_WD]
-    MATCH_VAL_F32 flg_grad_clip,     [rbp + TRN_GRAD_CLIP]
+    MATCH_VAL_F32 flg_lr,            [rbp + TRN_LR_MAX], 1
+    MATCH_VAL_F32 flg_wd,            [rbp + TRN_WD], 1
+    MATCH_VAL_F32 flg_grad_clip,     [rbp + TRN_GRAD_CLIP], 1
     MATCH_VAL_F32 flg_temp,          [rel opt_temp]
     MATCH_VAL_F32 flg_topp,          [rel opt_topp]
 
-    ; --sample-only
+    mov     rdi, r14
+    lea     rsi, [rel flg_save_state]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_sample_only
+    mov     byte [rel opt_save_state], 1
+    jmp     .arg_next
+
+.chk_sample_only:
     mov     rdi, r14
     lea     rsi, [rel flg_sample_only]
     call    str_eq
@@ -237,6 +253,50 @@ _start:
     jmp     .arg_lp
 
 .args_done:
+    cmp     byte [rel opt_save_state], 0
+    je      .resume_args
+    cmp     qword [rel opt_save], 0
+    je      .err_state_args
+    cmp     qword [rel opt_dump_debug], 0
+    jne     .err_state_args
+    cmp     qword [rbp + TRN_SAMPLE_ONLY], 0
+    jne     .err_state_args
+.resume_args:
+    cmp     qword [rel opt_resume], 0
+    je      .stop_args
+    cmp     qword [rel opt_load], 0
+    jne     .err_resume_args
+    cmp     qword [rel opt_dump_debug], 0
+    jne     .err_resume_args
+    cmp     qword [rbp + TRN_SAMPLE_ONLY], 0
+    jne     .err_resume_args
+    cmp     byte [rel opt_train_args], 0
+    jne     .err_resume_args
+.stop_args:
+    mov     rsi, [rel opt_stop_after]
+    test    rsi, rsi
+    jz      .shape_args
+    cmp     byte [rel opt_save_state], 0
+    je      .err_state_args
+    xor     eax, eax
+.stop_digit:
+    movzx   edx, byte [rsi]
+    inc     rsi
+    test    edx, edx
+    jz      .stop_parsed
+    sub     edx, '0'
+    cmp     edx, 9
+    ja      .err_stop
+    imul    rax, rax, 10
+    jo      .err_stop
+    add     rax, rdx
+    jo      .err_stop
+    jmp     .stop_digit
+.stop_parsed:
+    test    rax, rax
+    jz      .err_stop
+    mov     [rel opt_stop_after], rax
+.shape_args:
     ; Kernels need D, head_dim and FF on a positive 16-float boundary, and H dividing D
     mov     rax, [rbp + TRN_DIM]
     test    rax, rax
@@ -290,11 +350,6 @@ _start:
     mov     [rbp + TRN_WARMUP], rax
 .warmup_ok:
 
-    ; Initialize thread pool
-    mov     rdi, [rel opt_threads]
-    call    tp_init
-    mov     [rel opt_threads], rax
-
     ; ========================================================================
     ; SAMPLE-ONLY MODE (--load <ckpt> --sample-only [--prompt "..."])
     ; ========================================================================
@@ -308,6 +363,9 @@ _start:
     call    load_checkpoint
     test    rax, rax
     js      .err_ckpt
+
+    mov     rdi, [rel opt_threads]
+    call    tp_init
 
     mov     rdi, [rel opt_prompt]
     mov     rsi, [rel opt_sample_tokens]
@@ -334,12 +392,12 @@ _start:
     test    rdi, rdi
     jz      .usage
 
-    ; If --load provided, load checkpoint header + layout + weights first, then dataset
-    mov     rax, [rel opt_load]
-    test    rax, rax
+    mov     rdi, [rel opt_resume]
+    test    rdi, rdi
+    cmovz   rdi, [rel opt_load]
+    test    rdi, rdi
     jz      .fresh_init
 
-    mov     rdi, rax
     call    load_checkpoint
     test    rax, rax
     js      .err_ckpt
@@ -347,6 +405,8 @@ _start:
     mov     rdi, [rel opt_data]
     mov     esi, 1                      ; keep loaded vocab
     call    load_dataset
+    cmp     rax, -2
+    je      .err_resume_data
     test    rax, rax
     js      .err_data
     jmp     .ready_train
@@ -358,6 +418,14 @@ _start:
     test    rax, rax
     js      .err_data
 
+    cmp     byte [rel opt_save_state], 0
+    je      .fresh_layout
+    mov     rdi, rbp
+    call    check_state_config
+    test    eax, eax
+    js      .err_state_config
+.fresh_layout:
+    xor     edi, edi                    ; no checkpoint parameter count to match
     call    gpt_init_layout
     test    rax, rax
     js      .err_oom
@@ -365,17 +433,48 @@ _start:
     call    gpt_init_weights
 
 .ready_train:
+    mov     rax, [rel opt_stop_after]
+    test    rax, rax
+    cmovz   rax, [rbp + TRN_STEPS]
+    cmp     rax, [rbp + TRN_STEPS]
+    ja      .err_stop
+    mov     [rel opt_stop_after], rax
+    cmp     qword [rel opt_resume], 0
+    je      .check_split
+    cmp     rax, [rbp + TRN_CUR_STEP]
+    jbe     .err_stop
+.check_split:
     ; sample_batch reads T + 1 tokens from the start of a split, so each split it samples must hold them
     mov     rax, [rbp + TRN_SEQ]
     cmp     [rbp + TRN_TRAIN_LEN], rax
     jbe     .err_data_short
-    cmp     qword [rel opt_eval_every], 0
-    je      .data_len_ok
+    cmp     [rbp + TRN_VAL_LEN], rax
+    ja      .data_len_ok
     cmp     qword [rel opt_dump_debug], 0
     jne     .data_len_ok
-    cmp     [rbp + TRN_VAL_LEN], rax
-    jbe     .err_data_short
+    mov     rcx, [rel opt_eval_every]
+    test    rcx, rcx
+    jz      .data_len_ok
+    cmp     qword [rel opt_resume], 0
+    je      .err_data_short             ; fresh runs evaluate at step 0
+    mov     rax, [rel opt_stop_after]
+    cmp     rax, [rbp + TRN_STEPS]
+    je      .err_data_short             ; evaluation at the planned final step
+    xor     edx, edx
+    div     rcx
+    mov     rax, [rel opt_stop_after]
+    sub     rax, rdx                    ; last evaluation step at or before the stop
+    cmp     rax, [rbp + TRN_CUR_STEP]
+    ja      .err_data_short
 .data_len_ok:
+    mov     rdi, [rel opt_threads]
+    call    tp_init
+    cmp     qword [rel opt_resume], 0
+    je      .threads_ok
+    cmp     rax, [rel opt_threads]
+    jne     .err_resume_threads
+.threads_ok:
+    mov     [rel opt_threads], rax
 
     ; Decide whether live ANSI TUI is active:
     ;   --dump-debug -> always plain
@@ -425,6 +524,8 @@ _start:
     ; Step 0 pre-training val eval + sample (only when NOT in --dump-debug)
     cmp     qword [rel opt_dump_debug], 0
     jne     .start_loop
+    cmp     qword [rel opt_resume], 0
+    jne     .start_loop
 
     cmp     qword [rel opt_eval_every], 0
     je      .pre_sample
@@ -457,17 +558,16 @@ _start:
     call    print_sample_block
 
     ; ========================================================================
-    ; MAIN TRAINING LOOP: step = 0 .. steps - 1
+    ; MAIN TRAINING LOOP: completed .. stop_after - 1
     ; ========================================================================
 .start_loop:
     call    sys_clock_ns
     mov     [rel tm_train_start], rax
 
-    xor     r12d, r12d                  ; step = 0
+    mov     r12, [rbp + TRN_CUR_STEP]
 .train_lp:
-    cmp     r12, [rbp + TRN_STEPS]
+    cmp     r12, [rel opt_stop_after]
     jae     .train_done
-    mov     [rbp + TRN_CUR_STEP], r12
 
     call    sys_clock_ns
     mov     [rel tm_step_start], rax
@@ -532,7 +632,7 @@ _start:
     ; Always log step 0 and final step
     test    r12, r12
     jz      .set_log
-    cmp     r13, [rbp + TRN_STEPS]
+    cmp     r13, [rel opt_stop_after]
     je      .set_log
     mov     rcx, [rel opt_log_every]
     test    rcx, rcx
@@ -628,6 +728,9 @@ _start:
     jmp     .train_lp
 
 .train_done:
+    mov     rax, [rbp + TRN_CUR_STEP]
+    mov     [rbp + TRN_CUR_STEP], r12
+    sub     r12, rax                    ; updates in this process, for the timing summary
     call    sys_clock_ns
     mov     [rel tm_train_end], rax
 
@@ -676,7 +779,7 @@ _start:
     lea     rsi, [rel msg_done_1]
     call    write_cstr
     mov     edi, 1
-    mov     rsi, [rbp + TRN_STEPS]
+    mov     rsi, r12
     call    write_u64
     mov     edi, 1
     lea     rsi, [rel msg_done_2]
@@ -691,7 +794,7 @@ _start:
 
     ; avg step ms = dt_ns / (steps * 1e6)
     vmovsd  xmm0, [rel tm_tmp]
-    vcvtsi2sd xmm1, xmm1, [rbp + TRN_STEPS]
+    vcvtsi2sd xmm1, xmm1, r12
     vmulsd  xmm1, xmm1, [rel md_1e6]
     vdivsd  xmm0, xmm0, xmm1
     mov     edi, 1
@@ -701,9 +804,9 @@ _start:
     call    write_cstr
 
     ; avg train tok/s = (steps * BT * 1e9) / dt_ns
-    mov     rax, [rbp + TRN_STEPS]
-    imul    rax, [rbp + TRN_BT]
-    vcvtsi2sd xmm0, xmm0, rax
+    vcvtsi2sd xmm0, xmm0, r12
+    vcvtsi2sd xmm1, xmm1, [rbp + TRN_BT]
+    vmulsd  xmm0, xmm0, xmm1
     vmulsd  xmm0, xmm0, [rel md_1e9]
     vdivsd  xmm0, xmm0, [rel tm_tmp]
     mov     edi, 1
@@ -752,8 +855,11 @@ _start:
     call    sys_exit_group
 
 .err_ckpt:
-    mov     edi, 2
     lea     rsi, [rel msg_err_ckpt]
+    lea     rax, [rel msg_err_resume_ckpt]
+    cmp     qword [rel opt_resume], 0
+    cmovne  rsi, rax
+    mov     edi, 2
     call    write_cstr
     mov     edi, 4
     call    sys_exit_group
@@ -800,6 +906,29 @@ _start:
     mov     edi, 9
     call    sys_exit_group
 
+.err_state_args:
+    lea     rsi, [rel msg_err_state_args]
+    jmp     .err_state
+.err_resume_args:
+    lea     rsi, [rel msg_err_resume_args]
+    jmp     .err_state
+.err_stop:
+    lea     rsi, [rel msg_err_stop]
+    jmp     .err_state
+.err_state_config:
+    lea     rsi, [rel msg_err_state_config]
+    jmp     .err_state
+.err_resume_data:
+    lea     rsi, [rel msg_err_resume_data]
+    jmp     .err_state
+.err_resume_threads:
+    lea     rsi, [rel msg_err_resume_threads]
+.err_state:
+    mov     edi, 2
+    call    write_cstr
+    mov     edi, 9
+    call    sys_exit_group
+
 ; ============================================================================
 ; DATASET LOADER, VOCAB DISCOVERY, BATCH SAMPLER & VAL EVAL
 ; ============================================================================
@@ -827,6 +956,11 @@ load_dataset:
     test    rax, rax
     js      .err_close
     mov     r14, [rsp + STAT_ST_SIZE]   ; data_size
+    cmp     qword [rel opt_resume], 0
+    je      .check_size
+    cmp     r14, [rbx + TRN_DATA_SIZE]
+    jne     .data_mismatch_close
+.check_size:
     cmp     r14, 16
     jb      .err_close
 
@@ -841,6 +975,28 @@ load_dataset:
 
     mov     [rbx + TRN_DATA_SIZE], r14
 
+    cmp     qword [rel opt_resume], 0
+    jne     .hash_data
+    cmp     byte [rel opt_save_state], 0
+    je      .vocab
+.hash_data:
+    mov     rax, 0xCBF29CE484222325     ; FNV-1a, including held-out bytes
+    mov     rdx, 0x100000001B3
+    xor     ecx, ecx
+.hash_lp:
+    movzx   esi, byte [r15 + rcx]
+    xor     rax, rsi
+    imul    rax, rdx
+    inc     rcx
+    cmp     rcx, r14
+    jb      .hash_lp
+    cmp     qword [rel opt_resume], 0
+    je      .store_hash
+    cmp     rax, [rbx + TRN_DATA_HASH]
+    jne     .data_mismatch
+.store_hash:
+    mov     [rbx + TRN_DATA_HASH], rax
+.vocab:
     test    r12d, r12d
     jnz     .encode
 
@@ -926,6 +1082,14 @@ load_dataset:
     mov     rsi, r14
     call    sys_munmap
     mov     rax, r12
+    jmp     .ret
+.data_mismatch:
+    mov     rax, -2
+    jmp     .release_source
+.data_mismatch_close:
+    mov     rdi, r13
+    call    sys_close
+    mov     rax, -2
     jmp     .ret
 .err_close:
     mov     rdi, r13
@@ -1061,17 +1225,198 @@ eval_val_loss:
 ; CHECKPOINT SAVE / LOAD (.gptckpt)
 ; ============================================================================
 
+%macro CHECKPOINT_CONFIG_FIELDS 1
+    %1 CST_DATA_SIZE, TRN_DATA_SIZE, rax
+    %1 CST_DATA_HASH, TRN_DATA_HASH, rax
+    %1 CST_RNG, TRN_RNG, rax
+    %1 CST_STEPS, TRN_STEPS, rax
+    %1 CST_WARMUP, TRN_WARMUP, rax
+    %1 CST_BATCH, TRN_BATCH, rax
+    %1 CST_GRAD_CLIP, TRN_GRAD_CLIP, eax
+    %1 CST_LR_MAX, TRN_LR_MAX, eax
+    %1 CST_WD, TRN_WD, eax
+%endmacro
+
+; int check_state_config(const TrainingContext *ctx)
+check_state_config:
+    ; Keep arena products in range before gpt_init_layout uses them.
+    %macro CHECK_EXTENT 1
+        mov     rax, [rdi + %1]
+        dec     rax
+        cmp     rax, 65534
+        ja      .bad
+    %endmacro
+    CHECK_EXTENT TRN_BATCH
+    CHECK_EXTENT TRN_SEQ
+    CHECK_EXTENT TRN_DIM
+    CHECK_EXTENT TRN_HIDDEN
+    mov     rax, [rdi + TRN_LAYERS]
+    cmp     rax, 65535
+    ja      .bad
+    inc     rax
+    imul    rax, [rdi + TRN_BATCH]
+    imul    rax, [rdi + TRN_SEQ]
+    cmp     rax, 0x7FFFFFFF
+    ja      .bad
+
+    mov     rax, [rdi + TRN_STEPS]
+    test    rax, rax
+    jle     .bad
+    cmp     [rdi + TRN_WARMUP], rax
+    ja      .bad
+
+    %macro CHECK_FINITE 1
+        mov     eax, [rdi + %1]
+        and     eax, 0x7FFFFFFF
+        cmp     eax, 0x7F800000
+        jae     .bad
+    %endmacro
+    CHECK_FINITE TRN_GRAD_CLIP
+    CHECK_FINITE TRN_LR_MAX
+    CHECK_FINITE TRN_WD
+    %macro CHECK_POSITIVE_F32 1
+        mov     eax, [rdi + %1]
+        dec     eax
+        cmp     eax, 0x7F7FFFFE
+        ja      .bad
+    %endmacro
+    CHECK_POSITIVE_F32 TRN_RMS_EPS
+    CHECK_POSITIVE_F32 TRN_ROPE_THETA
+    xor     eax, eax
+    ret
+.bad:
+    mov     eax, -1
+    ret
+
 ; int64 save_checkpoint(const char *path)
 save_checkpoint:
-    push    rbx
-    push    r12
-    sub     rsp, CKPT_HDR_SIZE + 8      ; 72 + 16 + 8 = 96 (16B aligned)
-    lea     rbx, [rel g_trn]
-
+    cmp     byte [rel opt_save_state], 0
+    jne     save_state_checkpoint
+    sub     rsp, 8
     call    sys_openat_wr
+    add     rsp, 8
+    test    rax, rax
+    js      .ret
+    mov     edi, eax
+    jmp     write_checkpoint
+.ret:
+    ret
+
+; int64 save_state_checkpoint(const char *path)
+save_state_checkpoint:
+    push    r12
+    push    r13
+    sub     rsp, CKPT_PATH_MAX + 8
+    mov     r12, rdi
+    call    str_len
+    cmp     rax, CKPT_PATH_MAX
+    jae     .err
+    lea     rsi, [r12 + rax]
+.find_dir:
+    cmp     rsi, r12
+    je      .cwd
+    dec     rsi
+    cmp     byte [rsi], '/'
+    jne     .find_dir
+    lea     rcx, [rsi + 1]
+    mov     rsi, r12
+    mov     r12, rcx
+    sub     rcx, rsi
+    mov     rdi, rsp
+    rep     movsb
+    mov     byte [rdi], 0
+    jmp     .open_dir
+.cwd:
+    mov     word [rsp], '.'
+.open_dir:
+    cmp     byte [r12], 0
+    je      .err
+    mov     eax, SYS_openat
+    mov     edi, AT_FDCWD
+    mov     rsi, rsp
+    mov     edx, O_PATH_DIRECTORY
+    syscall
     test    rax, rax
     js      .err
-    mov     r12, rax                    ; fd
+    mov     r13d, eax
+
+    ; Independent basename leaves room for targets of length NAME_MAX.
+    mov     dword [rsp], '.agp'
+    mov     word [rsp + 4], 't-'
+    cmp     byte [r12], '.'
+    jne     .temp_suffix
+    mov     byte [rsp], '~'            ; the temporary name must differ from the target
+.temp_suffix:
+    mov     eax, SYS_getpid
+    syscall
+    lea     rdx, [rel ckpt_hex_digits]
+    mov     ecx, 8
+.pid_hex:
+    mov     esi, eax
+    and     esi, 15
+    mov     sil, [rdx + rsi]
+    mov     [rsp + rcx + 5], sil
+    shr     eax, 4
+    dec     ecx
+    jnz     .pid_hex
+    mov     word [rsp + 14], '0'
+.open_temp:
+    mov     eax, SYS_openat
+    mov     edi, r13d
+    mov     rsi, rsp
+    mov     edx, O_WRONLY_CREAT_EXCL
+    mov     r10d, 0o600
+    syscall
+    cmp     rax, -EEXIST
+    jne     .opened_temp
+    inc     byte [rsp + 14]
+    cmp     byte [rsp + 14], '9'
+    jbe     .open_temp
+.opened_temp:
+    test    rax, rax
+    js      .err_dir
+    mov     edi, eax
+    call    write_checkpoint
+    test    rax, rax
+    js      .unlink_temp
+
+    mov     eax, SYS_renameat
+    mov     edi, r13d
+    mov     rsi, rsp
+    mov     edx, r13d
+    mov     r10, r12
+    syscall
+    test    rax, rax
+    jns     .close_dir
+.unlink_temp:
+    mov     eax, SYS_unlinkat
+    mov     edi, r13d
+    mov     rsi, rsp
+    xor     edx, edx
+    syscall
+.err_dir:
+    mov     rax, -1
+.close_dir:
+    mov     r12, rax
+    mov     edi, r13d
+    call    sys_close
+    mov     rax, r12
+    jmp     .ret
+.err:
+    mov     rax, -1
+.ret:
+    add     rsp, CKPT_PATH_MAX + 8
+    pop     r13
+    pop     r12
+    ret
+
+; int64 write_checkpoint(int fd) — takes ownership of fd
+write_checkpoint:
+    push    rbx
+    push    r12
+    sub     rsp, CKST_HDR_SIZE + 8
+    lea     rbx, [rel g_trn]
+    mov     r12d, edi
 
     ; Zero 64B header
     xor     eax, eax
@@ -1096,7 +1441,6 @@ save_checkpoint:
     mov     eax, [rbx + TRN_SEQ]
     mov     [rsp + CHDR_SEQ], eax
     mov     rax, [rbx + TRN_CUR_STEP]
-    inc     rax
     mov     [rsp + CHDR_STEP], rax
     mov     rax, [rbx + TRN_N_PARAMS]
     mov     [rsp + CHDR_N_PARAMS], rax
@@ -1121,27 +1465,57 @@ save_checkpoint:
     test    rax, rax
     js      .err_close
 
-    ; Write n_params * 4 bytes of FP32 weights
+    %macro WRITE_VECTOR 1
+        mov     edi, r12d
+        mov     rsi, [rbx + %1]
+        mov     rdx, [rbx + TRN_N_PARAMS]
+        shl     rdx, 2
+        call    sys_write_all
+        test    rax, rax
+        js      .err_close
+    %endmacro
+    WRITE_VECTOR TRN_PARAMS
+    cmp     byte [rel opt_save_state], 0
+    je      .close
+
+    mov     dword [rsp + CST_MAGIC], CKST_MAGIC
+    mov     dword [rsp + CST_VERSION], CKST_VERSION
+    %macro STORE_STATE 3
+        mov     %3, [rbx + %2]
+        mov     [rsp + %1], %3
+    %endmacro
+    CHECKPOINT_CONFIG_FIELDS STORE_STATE
+    STORE_STATE CST_B1_POW, TRN_B1_POW, rax
+    STORE_STATE CST_B2_POW, TRN_B2_POW, rax
+    STORE_STATE CST_COMPLETED, TRN_CUR_STEP, rax
+    mov     eax, [rel opt_threads]
+    mov     [rsp + CST_THREADS], eax
     mov     edi, r12d
-    mov     rsi, [rbx + TRN_PARAMS]
-    mov     rdx, [rbx + TRN_N_PARAMS]
-    shl     rdx, 2
+    mov     rsi, rsp
+    mov     edx, CKST_HDR_SIZE
     call    sys_write_all
     test    rax, rax
     js      .err_close
+    WRITE_VECTOR TRN_OPT_M
+    WRITE_VECTOR TRN_OPT_V
 
+    mov     eax, SYS_fsync
+    mov     edi, r12d
+    syscall
+    test    rax, rax
+    js      .err_close
+
+.close:
     mov     rdi, r12
     call    sys_close
-    xor     eax, eax
     jmp     .ret
 
 .err_close:
     mov     rdi, r12
     call    sys_close
-.err:
     mov     rax, -1
 .ret:
-    add     rsp, CKPT_HDR_SIZE + 8
+    add     rsp, CKST_HDR_SIZE + 8
     pop     r12
     pop     rbx
     ret
@@ -1152,7 +1526,8 @@ load_checkpoint:
     push    r12
     push    r13
     push    r14
-    sub     rsp, STAT_SIZE + 8          ; 4*8 + 152 + 8 = 192 (16B aligned)
+    push    r15
+    sub     rsp, STAT_SIZE
     lea     rbx, [rel g_trn]
 
     call    sys_openat_ro
@@ -1184,6 +1559,61 @@ load_checkpoint:
     cmp     dword [r14 + CHDR_VERSION], CKPT_VERSION
     jne     .err_unmap
 
+    mov     r12, [r14 + CHDR_N_PARAMS]
+    test    r12, r12
+    jle     .err_unmap
+    imul    rax, r12, 4
+    jo      .err_unmap
+    mov     rcx, r13
+    sub     rcx, CKPT_HDR_SIZE + CKPT_VOCAB_SIZE_B
+    sub     rcx, rax                    ; bytes beyond the v1 weights
+    jb      .err_unmap
+    xor     r15d, r15d
+    cmp     qword [rel opt_resume], 0
+    je      .load_shape
+    imul    rax, r12, 8                ; both moment vectors
+    jo      .err_unmap
+    sub     rcx, CKST_HDR_SIZE
+    jb      .err_unmap
+    cmp     rcx, rax
+    jne     .err_unmap
+    lea     r15, [r14 + r12*4 + CKPT_HDR_SIZE + CKPT_VOCAB_SIZE_B]
+    cmp     dword [r15 + CST_MAGIC], CKST_MAGIC
+    jne     .err_unmap
+    cmp     dword [r15 + CST_VERSION], CKST_VERSION
+    jne     .err_unmap
+
+    mov     rax, [r14 + CHDR_STEP]
+    test    rax, rax
+    jle     .err_unmap
+    cmp     rax, [r15 + CST_STEPS]
+    ja      .err_unmap
+    cmp     rax, [r15 + CST_COMPLETED]
+    jne     .err_unmap
+    mov     [rbx + TRN_CUR_STEP], rax
+    mov     eax, [r15 + CST_THREADS]
+    dec     eax
+    cmp     eax, MAX_THREADS - 1
+    ja      .err_unmap
+    inc     eax
+    mov     [rel opt_threads], rax
+    cmp     qword [r15 + CST_RNG], 0
+    je      .err_unmap
+    cmp     qword [r15 + CST_DATA_SIZE], 16
+    jb      .err_unmap
+    mov     rax, 0x3FF0000000000000     ; AdamW powers are in [0, 1)
+    cmp     [r15 + CST_B1_POW], rax
+    jae     .err_unmap
+    cmp     [r15 + CST_B2_POW], rax
+    jae     .err_unmap
+
+    %macro LOAD_STATE 3
+        mov     %3, [r15 + %1]
+        mov     [rbx + %2], %3
+    %endmacro
+    CHECKPOINT_CONFIG_FIELDS LOAD_STATE
+
+.load_shape:
     mov     eax, [r14 + CHDR_VOCAB]
     mov     [rbx + TRN_VOCAB], rax
     mov     eax, [r14 + CHDR_DIM]
@@ -1229,41 +1659,43 @@ load_checkpoint:
     test    al, 15
     jnz     .err_unmap
 
-    ; Copy 512B vocab tables
+    test    r15, r15
+    jnz     .check_state_config
+    cmp     byte [rel opt_save_state], 0
+    je      .copy_vocab
+.check_state_config:
+    mov     rdi, rbx
+    call    check_state_config
+    test    eax, eax
+    js      .err_unmap
+.copy_vocab:
     lea     rdi, [rbx + TRN_ID_TO_BYTE]
     lea     rsi, [r14 + CKPT_HDR_SIZE]
     mov     ecx, 64
-.cp_voc:
-    mov     rax, [rsi + rcx*8 - 8]
-    mov     [rdi + rcx*8 - 8], rax
-    dec     ecx
-    jnz     .cp_voc
+    rep     movsq
 
-    ; Initialize model layout matching checkpoint dims
+    mov     rdi, r12
     call    gpt_init_layout
     test    rax, rax
     js      .err_unmap
 
-    ; Verify n_params & file size
-    mov     rax, [rbx + TRN_N_PARAMS]
-    cmp     rax, [r14 + CHDR_N_PARAMS]
-    jne     .err_unmap
-    shl     rax, 2                      ; weight bytes
-    lea     rcx, [rax + CKPT_HDR_SIZE + CKPT_VOCAB_SIZE_B]
-    cmp     r13, rcx
-    jb      .err_unmap
-
-    ; Copy weights into g_trn.params
     mov     rdi, [rbx + TRN_PARAMS]
     lea     rsi, [r14 + CKPT_HDR_SIZE + CKPT_VOCAB_SIZE_B]
-    xor     rcx, rcx
-.cp_w:
-    cmp     rcx, rax
-    jae     .cp_done
-    mov     edx, [rsi + rcx]
-    mov     [rdi + rcx], edx
-    add     rcx, 4
-    jmp     .cp_w
+    mov     rcx, r12
+    rep     movsd
+    test    r15, r15
+    jz      .cp_done
+
+    ; gpt_init_layout initializes these to 1.0 even for a resume.
+    LOAD_STATE CST_B1_POW, TRN_B1_POW, rax
+    LOAD_STATE CST_B2_POW, TRN_B2_POW, rax
+    lea     rsi, [r15 + CKST_HDR_SIZE]
+    mov     rdi, [rbx + TRN_OPT_M]
+    mov     rcx, r12
+    rep     movsd
+    mov     rdi, [rbx + TRN_OPT_V]
+    mov     rcx, r12
+    rep     movsd
 .cp_done:
 
     mov     rdi, r14
@@ -1283,7 +1715,8 @@ load_checkpoint:
 .err:
     mov     rax, -1
 .ret:
-    add     rsp, STAT_SIZE + 8
+    add     rsp, STAT_SIZE
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
@@ -2063,6 +2496,7 @@ md_one:     dq 1.0
 md_half:    dq 0.5
 md_1e6:     dq 1000000.0
 md_1e9:     dq 1000000000.0
+ckpt_hex_digits: db "0123456789abcdef"
 
 flg_data:          db "--data", 0
 flg_steps:         db "--steps", 0
@@ -2087,6 +2521,9 @@ flg_temp:          db "--temp", 0
 flg_topp:          db "--topp", 0
 flg_save:          db "--save", 0
 flg_load:          db "--load", 0
+flg_save_state:    db "--save-state", 0
+flg_resume:        db "--resume", 0
+flg_stop_after:    db "--stop-after", 0
 flg_sample_only:   db "--sample-only", 0
 flg_tui:           db "--tui", 0
 flg_plain:         db "--plain", 0
@@ -2143,18 +2580,25 @@ msg_err_need_load: db "error: --sample-only requires --load <ckpt>", 10, 0
 msg_err_data:      db "error: failed to load dataset", 10, 0
 msg_err_data_short: db "error: dataset too short for --seq (the train and val splits need seq + 1 bytes each)", 10, 0
 msg_err_ckpt:      db "error: failed to load checkpoint", 10, 0
+msg_err_resume_ckpt: db "error: --resume needs a valid checkpoint from --save-state", 10, 0
 msg_err_save:      db "error: failed to save checkpoint", 10, 0
 msg_err_oom:       db "error: mmap arena allocation failed", 10, 0
 msg_err_shape:     db "error: --dim, --hidden and head_dim must be multiples of 16, and --heads must divide --dim", 10, 0
 msg_err_dump_path: db "error: --dump-debug path is longer than 493 bytes", 10, 0
 msg_err_float:     db "error: expected a finite decimal or scientific number for ", 0
+msg_err_state_args: db "error: --stop-after needs --save-state and --save; --save-state is for training without --dump-debug", 10, 0
+msg_err_resume_args: db "error: --resume restores training settings; omit overrides, --load, --sample-only, and --dump-debug", 10, 0
+msg_err_stop:      db "error: stop step must be greater than completed steps and at most the planned total", 10, 0
+msg_err_state_config: db "error: invalid shape or settings for --save-state", 10, 0
+msg_err_resume_data: db "error: dataset differs from the training checkpoint", 10, 0
+msg_err_resume_threads: db "error: could not start the checkpoint's thread count", 10, 0
 
 msg_usage:
     db "asm-gpt-train (100% pure x86-64 AVX2/FMA Mini-GPT trainer & sampler, zero libc)", 10
     db "Usage: asm-gpt-train --data <file> [options]", 10
     db '       asm-gpt-train --load <ckpt> --sample-only --prompt "ROMEO:\n" [options]', 10
     db "  --data <path>         Dataset text file (auto 90%/10% train/val split)", 10
-    db "  --steps <N>           Training steps (default: 1500)", 10
+    db "  --steps <N>           Planned total training steps (default: 1500)", 10
     db "  --batch <B>           Batch size (default: 16)", 10
     db "  --seq <T>             Sequence length (default: 128)", 10
     db "  --dim <D>             Model dimension, mult of 16 (default: 192)", 10
@@ -2175,7 +2619,10 @@ msg_usage:
     db "  --temp <float>        Sampling temperature, 0=greedy (default: 0.8)", 10
     db "  --topp <float>        Top-p threshold (default: 0.95)", 10
     db "  --save <path>         Save binary checkpoint (.gptckpt)", 10
-    db "  --load <path>         Load binary checkpoint (.gptckpt)", 10
+    db "  --load <path>         Load weights and vocabulary; start training state fresh", 10
+    db "  --save-state          With --save, include optimizer and training state", 10
+    db "  --resume <path>       Restore training state and settings; supply the same --data", 10
+    db "  --stop-after <N>      With --save-state, stop after global step N", 10
     db "  --sample-only         Generate from loaded checkpoint without training", 10
     db "  --prompt <str>        Sampling prompt (supports \n escapes)", 10
     db "  --tui                 Force live ANSI/UTF-8 TUI dashboard (auto on TTY)", 10
@@ -2187,6 +2634,8 @@ alignb 8
 opt_data:          resq 1
 opt_save:          resq 1
 opt_load:          resq 1
+opt_resume:        resq 1
+opt_stop_after:    resq 1
 opt_dump_debug:    resq 1
 opt_prompt:        resq 1
 opt_threads:       resq 1
@@ -2207,6 +2656,8 @@ tm_train_end:      resq 1
 tm_step_start:     resq 1
 tm_step_end:       resq 1
 tm_tmp:            resq 1
+opt_save_state:    resb 1
+opt_train_args:    resb 1
 
 alignb 64
 dbg_losses:        resd 4096
