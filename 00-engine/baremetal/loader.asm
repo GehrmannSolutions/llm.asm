@@ -473,6 +473,7 @@ check_model:
 %include "os/theme.inc"
 %endif
 %include "drivers/net_e1000/e1000.inc"
+%include "drivers/net_rtl8168h/rtl8168h.inc"
 %include "net/eth_arp.inc"
 %include "net/ipv4_icmp.inc"
 %include "net/udp_dhcp.inc"

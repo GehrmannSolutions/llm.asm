@@ -44,7 +44,7 @@ Modern AI stacks pull in gigabytes of Linux, Python, PyTorch, CUDA runtime, and 
 - **Built-In Tiny C Compiler & RAM-FS:** Compiles a Standard-C subset (`<os.h>` canvas API) in `<1 ms` directly in Ring-0 RAM into bounds-checked 8-byte bytecode inside a `32 KiB` code / `32 KiB` data sandbox (`500,000`-step guard, [`tiny_c.inc`](00-engine/baremetal/os/tiny_c.inc)).
 - **Atomic In-Place Hot-Reload:** The model calls `app_write`, `app_read`, `app_list`, and `app_run` across 16 RAM-FS slots ([`app_fs.inc`](00-engine/baremetal/os/app_fs.inc)). Compile errors never crash or overwrite a running app, while valid builds hot-reload live into the right pane.
 - **Non-Blocking Split-Pane UI (~22 Hz Live Loop):** Left pane holds persistent chat; right pane hosts the `nvtop` GPU HUD (`F1`), RAM-FS App Launcher (`F2`), or running C/Web apps (`F3`, `464x664`). [`wm_bg_pump`](00-engine/baremetal/os/wm_split.inc) ticks active apps at **~22 Hz** and dispatches keys **while Qwen4 generates tokens**.
-- **Live Themes, Reasoning & Ring-0 `:8080` API:** `set_theme` repaints `1280x800` in `<2 ms`; `/effort off|low|high|xhigh` switches visible `[THINK]` reasoning **without wiping KV cache**; pure-NASM Intel `e1000`/`e1000e` TCP/IPv4 serves an OpenAI HTTP/SSE API + editable Web UI on `:8080`.
+- **Live Themes, Reasoning & Ring-0 `:8080` API:** `set_theme` repaints `1280x800` in `<2 ms`; `/effort off|low|high|xhigh` switches visible `[THINK]` reasoning **without wiping KV cache**; the pure-NASM TCP/IPv4 stack serves an OpenAI HTTP/SSE API + editable Web UI on `:8080`.
 
 </td>
 </tr>
@@ -102,7 +102,7 @@ flowchart LR
     HAL --> AGENT["Agent Harness<br/>(/effort + Tool Loop + /reset)"]
     AGENT --> TINYC["Tiny C Compiler + 16-Slot RAM-FS<br/>(tiny_c.inc + app_fs.inc)"]
     TINYC --> FB["1280x800 Split-Pane GOP FB<br/>(Chat + nvtop HUD + ~22 Hz App Canvas)"]
-    HAL --> NET["Pure-ASM e1000 TCP/IPv4 (:8080)<br/>(OpenAI SSE + /health + /apps/* + Web UI)"]
+    HAL --> NET["Pure-ASM Ethernet / TCP/IPv4 (:8080)<br/>(OpenAI SSE + /health + /apps/* + Web UI)"]
 ```
 
 <details>
@@ -154,7 +154,7 @@ make -C 00-engine/baremetal iso \
 make -C 00-engine iso MODEL=/path/to/Qwen3.5-35B-A3B-Q4_K_M.gguf TARGET=nvidia-ga10x OUT=llm-asm-35b.iso
 ```
 
-Write the resulting ISO to a USB drive or attach it as a UEFI CD-ROM (`q35`, `OVMF`, VFIO GPU passthrough, RAM >= `1.5x` total GGUF/PLE size, standard VGA/GOP `1280x800` + optional COM1 serial). Attach an Intel `e1000`/`e1000e` NIC (`8086:100E`, `10D3`, `100F`, `1004`) to expose `:8080` (`GET /`, `GET /apps/<name>`, `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`) via DHCPv4 with `192.168.1.250/24` fallback.
+Write the resulting ISO to a USB drive or attach it as a UEFI CD-ROM (`q35`, `OVMF`, VFIO GPU passthrough, RAM >= `1.5x` total GGUF/PLE size, standard VGA/GOP `1280x800` + optional COM1 serial). Supported Intel `e1000`/`e1000e` NICs (`8086:100E`, `10D3`, `100F`, `1004`) and Realtek RTL8168H/RTL8111H (`10EC:8168`, MAC XID `0x541`, [PHY caveat](00-engine/README.md#option-1-build--boot-the-zero-linux-uefi-iso-any-ampere-rtx-30xx--a-series)) expose `:8080` via DHCPv4 with a `192.168.1.250/24` fallback. Protected routes require the boot bearer token; see the [LAN console and API](00-engine/baremetal/README.md#lan-console-and-api).
 
 ### 2. Build Static Linux GPU Binaries (Zero `libc`, Zero `libcuda.so`)
 

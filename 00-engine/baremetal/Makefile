@@ -13,7 +13,7 @@ GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 
-.PHONY: all qwen35-efi iso media boot verify clean
+.PHONY: all qwen35-efi iso media boot verify test-net clean
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -26,7 +26,7 @@ build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
 build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
 	python3 $< "$(NVIDIA)" $@
 
-NET_DEPS := $(wildcard hal/*.inc drivers/net_e1000/*.inc net/*.inc)
+NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc net/*.inc)
 OS_DEPS := $(wildcard os/*.inc)
 
 .PHONY: build/nasm.flags.force
@@ -72,11 +72,18 @@ build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | b
 	nasm -Werror -f elf64 $< -o build/native_tiny_c.o
 	ld -z noexecstack -o $@ build/native_tiny_c.o
 
-build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/tcp_layout.inc net/web_ui.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
+build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
 	nasm -Werror $(NASMFLAGS) -f elf64 $< -o build/native_http_sec.o
 	ld -z noexecstack -o $@ build/native_http_sec.o
 
-verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec
+build/test_rtl8168h: tests/native_rtl8168h.asm $(NET_DEPS) | build
+	nasm -Werror -f elf64 $< -o build/native_rtl8168h.o
+	ld -z noexecstack -o $@ build/native_rtl8168h.o
+
+test-net: build/test_rtl8168h
+	$<
+
+verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec test-net
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c

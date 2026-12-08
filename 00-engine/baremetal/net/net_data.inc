@@ -3,8 +3,8 @@
 ; ============================================================================
 
 k_eth_bcast:     db 0xff,0xff,0xff,0xff,0xff,0xff
-k_net_no_nic:    db `NET: no supported NIC detected (offline mode)\r\n`,0
-k_net_dhcp_start: db `NET: Intel e1000 online, running DHCPv4...\r\n`,0
+k_net_no_nic:    db `NET: no supported NIC initialized (offline mode)\r\n`,0
+k_net_dhcp_start: db `NET: running DHCPv4...\r\n`,0
 k_net_offline:   db `NET: OFFLINE (no NIC)\r\n`,0
 k_net_st0:       db `NET: [`,0
 k_net_st_mac:    db `] MAC=`,0

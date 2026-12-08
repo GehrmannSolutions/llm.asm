@@ -1784,10 +1784,6 @@ tui_hud_refresh_cards:
     lea rsi,[k_hud_net_p8080]
     call http_buf_puts
     mov rsi,[net_name_ptr]
-    test rsi,rsi
-    jnz .net_nm
-    lea rsi,[k_nic_82540em]
-.net_nm:
     call http_buf_puts
     lea rsi,[k_hud_net_rb]
     call http_buf_puts

@@ -309,23 +309,24 @@ reserve_align 64
 q35_hud_metrics: resb 128
 reserve_align 4096
 q35_sb_buf:     resb 4096
-; --- Bare-Metal Network Stack (HAL + e1000 + ARP/IPv4/ICMP/DHCP/TCP/HTTP) ---
+; --- Bare-Metal Network Stack (NIC HAL + ARP/IPv4/ICMP/DHCP/TCP/HTTP) ---
+%include "hal/net_layout.inc"
 reserve_align 64
-net_ops_table:      resq 6
+net_ops:            resq 1
 net_ecam:           resq 1
-net_bar0:           resq 1
+net_pci_record:     resq 1
+net_mmio:           resq 1
 net_name_ptr:       resq 1
 net_pci_id:         resd 1
 net_rx_cur:         resd 1
 net_tx_cur:         resd 1
 net_rx_cur_len:     resd 1
-net_nic_ready:      resb 1
 net_up:             resb 1
 net_dhcp_ok:        resb 1
 net_in_infer:       resb 1
 dhcp_state:         resb 1
 dhcp_bcast:         resb 1
-resb 2
+reserve_align 8
 net_mac:            resb 8
 net_ip:             resd 1
 net_mask:           resd 1
@@ -380,13 +381,13 @@ http_gen_buf:       resb 32768
 http_resp_buf:      resb 65536
 http_token:         resb 33             ; 32 hex digits + NUL, empty on entropy failure
 reserve_align 4096
-net_rx_ring:        resb 128 * 16
+net_rx_ring:        resb NET_RX_DESC_CNT * 16
 reserve_align 4096
-net_tx_ring:        resb 32 * 16
+net_tx_ring:        resb NET_TX_DESC_CNT * 16
 reserve_align 4096
-net_rx_bufs:        resb 128 * 2048
+net_rx_bufs:        resb NET_RX_DESC_CNT * NET_PKT_BUF_STRIDE
 reserve_align 4096
-net_tx_bufs:        resb 32 * 2048
+net_tx_bufs:        resb NET_TX_DESC_CNT * NET_PKT_BUF_STRIDE
 reserve_align 4096
 net_tcp_rx_bufs:    resb TCP_MAX_CONNS * TCP_RX_BUF_CAP
 reserve_align 4096
