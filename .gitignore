@@ -24,3 +24,4 @@ __pycache__/
 08-aarch64/init.o
 08-aarch64/init
 08-aarch64/llm-lithium.img
+08-aarch64/llm-a64.dbg
