@@ -113,6 +113,7 @@
 .equ G_NGEN,       512
 .equ G_NPROMPT,    520
 .equ G_STACKS,     528
+.equ G_OPT_SYS,    536
 .equ G_SIZE,       1024
 
 .macro DUPC vreg, imm
@@ -163,6 +164,13 @@ _start:
     bl   streq
     cbz  x0, 1f
     str  x24, [x28, #G_OPT_PROMPT]
+    add  x21, x21, #2
+    b    .Larg
+1:  mov  x0, x22
+    adr  x1, s_s
+    bl   streq
+    cbz  x0, 1f
+    str  x24, [x28, #G_OPT_SYS]
     add  x21, x21, #2
     b    .Larg
 1:  mov  x0, x22
@@ -1690,24 +1698,58 @@ run_prompt:
     stp  x21, x22, [sp, #32]
     stp  x23, x24, [sp, #48]
     stp  x25, x26, [sp, #64]
-    // chat template
+    // chat template: [<|im_start|>system\n{sys}<|im_end|>\n] <|im_start|>user\n{prompt}...
     ldr  x19, [x28, #G_TOKS]
+    mov  x20, #0                // tokens so far
+    ldr  x0, [x28, #G_OPT_SYS]
+    cbz  x0, 5f
+    bl   strlen
+    cmp  x0, #(MAX_PROMPT / 2)
+    b.hs .Lrp_long
+    mov  w1, #(TOK_IM_START & 0xffff)
+    movk w1, #(TOK_IM_START >> 16), lsl #16
+    str  w1, [x19]
+    adr  x0, s_system
+    mov  x1, #6
+    add  x2, x19, #4
+    bl   bpe                    // "system" through the tokenizer, no hard-coded id
+    add  x20, x0, #1
+    mov  w1, #TOK_NL
+    str  w1, [x19, x20, lsl #2]
+    add  x20, x20, #1
+    ldr  x0, [x28, #G_OPT_SYS]
+    bl   strlen
+    mov  x1, x0
+    ldr  x0, [x28, #G_OPT_SYS]
+    add  x2, x19, x20, lsl #2
+    bl   bpe
+    add  x20, x20, x0
+    mov  w1, #(TOK_IM_END & 0xffff)
+    movk w1, #(TOK_IM_END >> 16), lsl #16
+    str  w1, [x19, x20, lsl #2]
+    add  x20, x20, #1
+    mov  w1, #TOK_NL
+    str  w1, [x19, x20, lsl #2]
+    add  x20, x20, #1
+5:  add  x1, x19, x20, lsl #2
     mov  w0, #(TOK_IM_START & 0xffff)
     movk w0, #(TOK_IM_START >> 16), lsl #16
-    str  w0, [x19]
+    str  w0, [x1]
     mov  w0, #TOK_USER
-    str  w0, [x19, #4]
+    str  w0, [x1, #4]
     mov  w0, #TOK_NL
-    str  w0, [x19, #8]
+    str  w0, [x1, #8]
+    add  x20, x20, #3
     ldr  x0, [x28, #G_OPT_PROMPT]
     bl   strlen
-    cmp  x0, #(MAX_PROMPT - 32)
+    add  x2, x0, x20
+    cmp  x2, #(MAX_PROMPT - 32)
     b.hs .Lrp_long
     mov  x1, x0
     ldr  x0, [x28, #G_OPT_PROMPT]
-    add  x2, x19, #12
+    add  x2, x19, x20, lsl #2
     bl   bpe
-    add  x20, x0, #3            // count
+    add  x20, x20, x0           // count
     add  x1, x19, x20, lsl #2
     mov  w0, #(TOK_IM_END & 0xffff)
     movk w0, #(TOK_IM_END >> 16), lsl #16
@@ -1872,6 +1914,8 @@ s_fault: .asciz "\n[llm-a64] fatal signal "
 s_fault_pc: .asciz " pc="
 s_fault_addr: .asciz " addr="
 s_fault_lr: .asciz " lr="
+s_s:     .asciz "-s"
+s_system: .ascii "system"
 s_m:     .asciz "-m"
 s_p:     .asciz "-p"
 s_n:     .asciz "-n"
@@ -1889,7 +1933,7 @@ s_toks:  .asciz " tok/s\n"
 s_toks_thr: .asciz " tok/s (threads="
 s_close: .asciz ")\n"
 msg_usage:
-    .ascii "usage: llm-a64 -m model.asmbin -p prompt [-n tokens] [-t threads] [-c ctx] [--think]\n"
+    .ascii "usage: llm-a64 -m model.asmbin -p prompt [-s system] [-n tokens] [-t threads] [-c ctx] [--think]\n"
     .asciz "Qwen3 .asmbin v2 (Q8_0, FP16 scales), greedy decoding\n"
 msg_oom:   .asciz "error: out of memory\n"
 msg_open:  .asciz "error: cannot open model file\n"
