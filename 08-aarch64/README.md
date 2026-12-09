@@ -23,6 +23,46 @@ Android 7 recovery kernel 3.18. `Qwen3-0.6B` Q8_0, prompt `What is 17 * 23?`:
 Output is identical for every thread count: each matrix row is computed by
 exactly one thread in a fixed order.
 
+## Zero-Android boot image (Mi MIX)
+
+[`init.S`](init.S) is PID 1 on the phone's own Linux 3.18 kernel, with no
+Android userspace at all. [`mkbootimg-lithium.sh`](mkbootimg-lithium.sh) packs
+it with `llm-a64` and the kernel from a dump of the phone's recovery partition
+into a 13 MB `boot.img`, started from RAM without flashing:
+
+```sh
+adb shell dd if=/dev/block/bootdevice/by-name/recovery of=/data/local/tmp/recovery.img
+adb pull /data/local/tmp/recovery.img
+./mkbootimg-lithium.sh recovery.img          # -> llm-lithium.img
+adb reboot bootloader
+fastboot boot llm-lithium.img
+```
+
+What `/init` does (4 KB of assembly):
+
+- mounts `/proc`, `/sys`; creates device nodes from sysfs (the kernel has no devtmpfs)
+- switches the Android USB gadget to one CDC-ACM port: the laptop gets `/dev/ttyACM0`
+- draws a text console on `/dev/fb0` (8x8 font, 3x; `FBIOPAN_DISPLAY`, opaque
+  pixels because the MDSS overlay honours alpha), mirrored to USB
+- mounts userdata read-only (`ext4 ro,noload`, no journal replay) and runs
+  `llm-a64` on `/data/local/tmp/llmasm/qwen3-0.6b-q8_0.asmbin`
+- then answers one question per line from USB; `/fastboot` and `/reboot`
+  restart the phone, any volume or power key reboots it
+
+Measured on the Mi MIX with nothing else running: **17.8 tok/s decode**
+(4 threads), 26 tok/s prefill, versus 14.1 tok/s under the TWRP recovery.
+
+```
+> What is the capital of Germany? Answer in one sentence.
+
+The capital of Germany is Berlin.
+[llm.asm/a64] prefill: 24 tok, 26.02 tok/s
+[llm.asm/a64] decode : 7 tok, 17.50 tok/s (threads=4)
+```
+
+Talk to it from the laptop with any serial terminal (`picocom /dev/ttyACM0`,
+or `screen`), in raw mode without local echo.
+
 ## Build and run
 
 ```sh
@@ -56,7 +96,6 @@ Decoding is greedy. The prompt goes through byte-level BPE without the
 ## Roadmap
 
 1. **Done:** native engine, threads, parity with x86-64.
-2. **Next:** a bootable `boot.img` for the Mi MIX: the phone's Linux kernel plus an
-   initramfs whose `/init` is `llm-a64`, with output on the framebuffer. Testable
-   without flashing via `fastboot boot`.
-3. **Later:** bare metal on Snapdragon, without a Linux kernel.
+2. **Done:** Zero-Android `boot.img` with framebuffer console and USB chat.
+3. **Next:** on-screen keyboard on the touch panel, multi-turn chat with a kept KV cache.
+4. **Later:** bare metal on Snapdragon, without a Linux kernel.

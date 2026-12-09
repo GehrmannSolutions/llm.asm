@@ -134,6 +134,7 @@ _start:
     add  x28, x28, :lo12:G
     ldr  x19, [sp]              // argc
     add  x20, sp, #8            // argv
+    bl   install_fault_handler
     // defaults
     mov  x0, #64
     str  x0, [x28, #G_OPT_N]
@@ -232,6 +233,90 @@ _start:
 .Lusage:
     adr  x0, msg_usage
     b    die
+
+// ================================================================ fault report
+// SIGSEGV/SIGBUS/SIGILL: print signal, pc and fault address, exit 128+sig
+install_fault_handler:
+    stp  x29, x30, [sp, #-48]!
+    mov  x29, sp
+    adr  x0, fault_handler
+    str  x0, [sp, #16]          // sa_handler
+    mov  x0, #4                 // SA_SIGINFO
+    str  x0, [sp, #24]          // sa_flags
+    str  xzr, [sp, #32]         // sa_restorer
+    str  xzr, [sp, #40]         // sa_mask
+    mov  x0, #11
+    bl   1f
+    mov  x0, #7
+    bl   1f
+    mov  x0, #4
+    bl   1f
+    ldp  x29, x30, [sp], #48
+    ret
+1:  add  x1, x29, #16
+    mov  x2, #0
+    mov  x3, #8
+    mov  x8, #134               // rt_sigaction
+    svc  #0
+    ret
+
+// handler(x0 sig, x1 siginfo, x2 ucontext)
+fault_handler:
+    mov  x19, x0
+    add  x20, x2, #176          // uc_mcontext: fault_address, regs[31], sp, pc
+    adr  x1, s_fault
+    mov  x0, #2
+    bl   write_str
+    mov  x0, #2
+    mov  x1, x19
+    bl   write_u64
+    adr  x1, s_fault_pc
+    mov  x0, #2
+    bl   write_str
+    ldr  x1, [x20, #264]
+    bl   write_hex
+    adr  x1, s_fault_addr
+    mov  x0, #2
+    bl   write_str
+    ldr  x1, [x20]
+    bl   write_hex
+    adr  x1, s_fault_lr
+    mov  x0, #2
+    bl   write_str
+    ldr  x1, [x20, #8 + 30*8]
+    bl   write_hex
+    adr  x1, s_nl
+    mov  x0, #2
+    bl   write_str
+    add  x0, x19, #128
+    mov  x8, #SYS_exit_group
+    svc  #0
+
+// write_hex(x1 value) to stderr
+write_hex:
+    sub  sp, sp, #32
+    mov  x2, #16
+    add  x3, sp, #18
+1:  and  x4, x1, #15
+    cmp  x4, #10
+    add  x5, x4, #'0'
+    add  x6, x4, #('a' - 10)
+    csel x5, x5, x6, lo
+    strb w5, [x3, #-1]!
+    lsr  x1, x1, #4
+    subs x2, x2, #1
+    b.ne 1b
+    mov  w5, #'x'
+    strb w5, [x3, #-1]!
+    mov  w5, #'0'
+    strb w5, [x3, #-1]!
+    mov  x0, #2
+    mov  x1, x3
+    mov  x2, #18
+    mov  x8, #SYS_write
+    svc  #0
+    add  sp, sp, #32
+    ret
 
 // ================================================================ helpers
 // x0 = cstr, x1 = cstr -> x0 = 1 if equal
@@ -1783,6 +1868,10 @@ rate:
 c_2pi_hi: .double 6.283185307179586
 c_2pi_lo: .double 2.4492935982947064e-16
 
+s_fault: .asciz "\n[llm-a64] fatal signal "
+s_fault_pc: .asciz " pc="
+s_fault_addr: .asciz " addr="
+s_fault_lr: .asciz " lr="
 s_m:     .asciz "-m"
 s_p:     .asciz "-p"
 s_n:     .asciz "-n"
