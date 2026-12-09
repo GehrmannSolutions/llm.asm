@@ -50,7 +50,7 @@ def main():
             line = sys.stdin.buffer.readline()
             if not line:
                 return
-            os.write(fd, line.rstrip(b"\r\n") + b"\n")
+            os.write(fd, b"\x02" + line.rstrip(b"\r\n") + b"\n")   # STX: see tty_line in init.S
 
 if __name__ == "__main__":
     main()

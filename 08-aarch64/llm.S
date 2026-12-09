@@ -1220,6 +1220,7 @@ attention:
     str  d8, [sp, #96]
     str  x3, [sp, #104]         // head end
     stp  d9, d10, [sp, #-16]!   // callee-saved halves used below
+    sub  sp, sp, #32            // pair path locals: [0] max B, [8] 1/sum A, [16] 1/sum B
     mov  x19, x0                // layer
     add  x20, x1, #1            // n = pos + 1
     ldr  x21, [x28, #G_HD]
@@ -1239,9 +1240,24 @@ attention:
     fdiv s8, s0, s8
     mov  x25, x2                // first head
 .Lat_head:
-    ldr  x1, [sp, #16 + 104]
+    ldr  x1, [sp, #48 + 104]
     cmp  x25, x1
     b.hs .Lat_done
+    // pair path: heads h, h+1 share one KV head (GQA group even, h even)
+    ldr  x0, [x28, #G_NH]
+    ldr  x2, [x28, #G_NKV]
+    udiv x2, x0, x2
+    tst  x2, #1
+    b.ne .Lat_single
+    tst  x25, #1
+    b.ne .Lat_single
+    add  x3, x25, #1
+    cmp  x3, x1
+    b.hs .Lat_single
+    bl   attn_pair
+    add  x25, x25, #2
+    b    .Lat_head
+.Lat_single:
     ldr  x0, [x28, #G_NH]
     ldr  x1, [x28, #G_NKV]
     udiv x2, x0, x1             // group
@@ -1341,6 +1357,7 @@ attention:
 11: add  x25, x25, #1
     b    .Lat_head
 .Lat_done:
+    add  sp, sp, #32
     ldp  d9, d10, [sp], #16
     ldr  d8, [sp, #96]
     ldp  x27, x0, [sp, #80]
@@ -1349,6 +1366,198 @@ attention:
     ldp  x21, x22, [sp, #32]
     ldp  x19, x20, [sp, #16]
     ldp  x29, x30, [sp], #112
+    ret
+
+
+// attn_pair: heads x25 and x25+1 of attention() (shares its registers and
+// locals: x20 n, x21 hd, x22 kvdim, x23 K base, x24 V base, s8 scale, sp+0..23).
+// Each K/V row is read once for both heads; per head the arithmetic is the
+// same instruction sequence as the single-head path, so results are identical.
+attn_pair:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    ldr  x0, [x28, #G_NH]
+    ldr  x1, [x28, #G_NKV]
+    udiv x2, x0, x1
+    udiv x26, x25, x2           // kv head
+    mul  x26, x26, x21
+    lsl  x26, x26, #2
+    ldr  x3, [x28, #G_QKV]
+    mul  x4, x25, x21
+    add  x3, x3, x4, lsl #2     // q A
+    add  x13, x3, x21, lsl #2   // q B
+    ldr  x5, [x28, #G_ATT]
+    ldr  x6, [x28, #G_ATT_STRIDE]
+    madd x27, x25, x6, x5       // scores A
+    add  x14, x27, x6           // scores B
+    mov  x7, #0
+    add  x8, x23, x26
+    lsl  x9, x22, #2
+    movz w10, #0xf149
+    movk w10, #0xff7f, lsl #16
+    fmov s9, w10                // max A
+    fmov s20, w10               // max B
+1:  cmp  x7, x20
+    b.hs 3f
+    mov  x10, x3
+    mov  x15, x13
+    mov  x11, x8
+    mov  x12, x21
+    movi v0.16b, #0
+    movi v1.16b, #0
+    movi v16.16b, #0
+    movi v17.16b, #0
+2:  ld1  {v4.4s, v5.4s}, [x11], #32
+    ld1  {v2.4s, v3.4s}, [x10], #32
+    ld1  {v18.4s, v19.4s}, [x15], #32
+    fmla v0.4s, v2.4s, v4.4s
+    fmla v1.4s, v3.4s, v5.4s
+    fmla v16.4s, v18.4s, v4.4s
+    fmla v17.4s, v19.4s, v5.4s
+    subs x12, x12, #8
+    b.ne 2b
+    fadd v0.4s, v0.4s, v1.4s
+    faddp v0.4s, v0.4s, v0.4s
+    faddp s0, v0.2s
+    fmul s0, s0, s8
+    str  s0, [x27, x7, lsl #2]
+    fmax s9, s9, s0
+    fadd v16.4s, v16.4s, v17.4s
+    faddp v16.4s, v16.4s, v16.4s
+    faddp s16, v16.2s
+    fmul s16, s16, s8
+    str  s16, [x14, x7, lsl #2]
+    fmax s20, s20, s16
+    add  x8, x8, x9
+    add  x7, x7, #1
+    b    1b
+3:  str  s20, [sp, #16]         // max B (caller's sp+0)
+    stp  x13, x14, [sp, #-16]!
+    mov  x0, x27
+    mov  x1, x20
+    fmov s0, s9
+    bl   att_softmax
+    ldp  x13, x14, [sp], #16
+    str  s0, [sp, #24]          // 1/sum A
+    stp  x13, x14, [sp, #-16]!
+    mov  x0, x14
+    mov  x1, x20
+    ldr  s0, [sp, #32]
+    bl   att_softmax
+    ldp  x13, x14, [sp], #16
+    str  s0, [sp, #32]          // 1/sum B
+    // p_t = score_t * (1/sum) in place (the value the single path computes inline)
+    ldr  s20, [sp, #24]
+    ldr  s21, [sp, #32]
+    mov  x7, #0
+4:  cmp  x7, x20
+    b.hs 5f
+    ldr  s0, [x27, x7, lsl #2]
+    fmul s0, s0, s20
+    str  s0, [x27, x7, lsl #2]
+    ldr  s0, [x14, x7, lsl #2]
+    fmul s0, s0, s21
+    str  s0, [x14, x7, lsl #2]
+    add  x7, x7, #1
+    b    4b
+5:  // out = sum_t p_t v_t, 32 dimensions at a time kept in registers:
+    // per element the same fmla sequence over t as the single path
+    ldr  x10, [x28, #G_XB]
+    mul  x4, x25, x21
+    add  x10, x10, x4, lsl #2   // out A
+    add  x15, x10, x21, lsl #2  // out B
+    add  x8, x24, x26           // V row of this kv head, t = 0
+    lsl  x9, x22, #2            // row stride
+    mov  x12, #0                // dimension offset (floats)
+6:  cmp  x12, x21
+    b.hs 9f
+    movi v16.16b, #0
+    movi v17.16b, #0
+    movi v18.16b, #0
+    movi v19.16b, #0
+    movi v20.16b, #0
+    movi v21.16b, #0
+    movi v22.16b, #0
+    movi v23.16b, #0
+    movi v24.16b, #0
+    movi v25.16b, #0
+    movi v26.16b, #0
+    movi v27.16b, #0
+    movi v28.16b, #0
+    movi v29.16b, #0
+    movi v30.16b, #0
+    movi v31.16b, #0
+    add  x11, x8, x12, lsl #2
+    mov  x2, x27
+    mov  x3, x14
+    mov  x7, x20
+7:  ld1r {v9.4s}, [x2], #4
+    ld1r {v10.4s}, [x3], #4
+    ld1  {v0.4s-v3.4s}, [x11]
+    add  x13, x11, #64
+    ld1  {v4.4s-v7.4s}, [x13]
+    fmla v16.4s, v0.4s, v9.4s
+    fmla v17.4s, v1.4s, v9.4s
+    fmla v18.4s, v2.4s, v9.4s
+    fmla v19.4s, v3.4s, v9.4s
+    fmla v20.4s, v4.4s, v9.4s
+    fmla v21.4s, v5.4s, v9.4s
+    fmla v22.4s, v6.4s, v9.4s
+    fmla v23.4s, v7.4s, v9.4s
+    fmla v24.4s, v0.4s, v10.4s
+    fmla v25.4s, v1.4s, v10.4s
+    fmla v26.4s, v2.4s, v10.4s
+    fmla v27.4s, v3.4s, v10.4s
+    fmla v28.4s, v4.4s, v10.4s
+    fmla v29.4s, v5.4s, v10.4s
+    fmla v30.4s, v6.4s, v10.4s
+    fmla v31.4s, v7.4s, v10.4s
+    add  x11, x11, x9
+    subs x7, x7, #1
+    b.ne 7b
+    add  x13, x10, x12, lsl #2
+    st1  {v16.4s-v19.4s}, [x13], #64
+    st1  {v20.4s-v23.4s}, [x13]
+    add  x13, x15, x12, lsl #2
+    st1  {v24.4s-v27.4s}, [x13], #64
+    st1  {v28.4s-v31.4s}, [x13]
+    add  x12, x12, #32
+    b    6b
+9:  ldp  x29, x30, [sp], #16
+    ret
+
+// att_softmax(x0 scores, x1 n, s0 max) -> s0 = 1/sum; pads the row to a
+// multiple of 4 with max-120 and replaces scores by exp(score - max).
+// Same steps as the single-head path in attention().
+att_softmax:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    FMOVC s1, 0xc2f00000        // -120
+    fadd s1, s0, s1
+    mov  x2, x1
+1:  tst  x2, #3
+    b.eq 2f
+    str  s1, [x0, x2, lsl #2]
+    add  x2, x2, #1
+    b    1b
+2:  fmov s6, s0
+    stp  x0, x2, [sp, #-16]!
+    bl   exp_consts
+    ldp  x0, x2, [sp], #16
+    dup  v6.4s, v6.s[0]
+    movi v7.16b, #0
+3:  ld1  {v0.4s}, [x0]
+    fsub v0.4s, v0.4s, v6.4s
+    EXPV v1, v0, v2, v3
+    st1  {v1.4s}, [x0], #16
+    fadd v7.4s, v7.4s, v1.4s
+    subs x2, x2, #4
+    b.ne 3b
+    faddp v7.4s, v7.4s, v7.4s
+    faddp s7, v7.2s
+    fmov s0, #1.0
+    fdiv s0, s0, s7
+    ldp  x29, x30, [sp], #16
     ret
 
 // argmax(x0 f32*, x1 n) -> x0 index
@@ -1458,11 +1667,18 @@ attn_share:
     mov  x29, sp
     ldr  x9, [x28, #G_NTHR]
     ldr  x10, [x28, #G_NH]
+    ldr  x11, [x28, #G_NKV]
+    udiv x11, x10, x11
+    and  x11, x11, #1           // odd GQA group: split by heads
+    eor  x11, x11, #1           // even: split by head pairs (shift 1)
+    lsr  x10, x10, x11
     mul  x2, x0, x10
     udiv x2, x2, x9
     add  x3, x0, #1
     mul  x3, x3, x10
     udiv x3, x3, x9
+    lsl  x2, x2, x11
+    lsl  x3, x3, x11
     ldr  x0, [x28, #G_JOB_LAYER]
     ldr  x1, [x28, #G_JOB_POS]
     bl   attention

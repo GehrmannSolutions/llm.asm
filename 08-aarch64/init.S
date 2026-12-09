@@ -1621,7 +1621,29 @@ tty_line:
     add  x3, x3, #1
     b    1b
 2:  strb wzr, [x1, x3]
-    mov  x0, x3
+    // host tools start each line with STX (0x02): keep only what follows the
+    // last one, so bytes the host tty echoed back before it went raw are dropped
+    mov  x4, #-1
+    mov  x5, #0
+3:  cmp  x5, x3
+    b.hs 4f
+    ldrb w6, [x1, x5]
+    cmp  w6, #2
+    csel x4, x5, x4, eq
+    add  x5, x5, #1
+    b    3b
+4:  cmn  x4, #1
+    b.eq 7f
+    add  x4, x4, #1             // first byte after STX
+    mov  x5, #0
+5:  ldrb w6, [x1, x4]
+    strb w6, [x1, x5]
+    cbz  w6, 6f
+    add  x4, x4, #1
+    add  x5, x5, #1
+    b    5b
+6:  mov  x3, x5
+7:  mov  x0, x3
     ret
 8:  mov  x0, #0
     ret
