@@ -133,6 +133,11 @@
 .equ G_JOB_OSTR,   672
 .equ G_OPT_SFILE,  680
 .equ G_ATTB,       688     // PB x nh score rows for batched attention
+.equ G_JOB_NEXT,   696     // next work unit (atomic, dynamic scheduling)
+.equ G_MM_FN,      704     // matmul_q8 kernel (v8.0 or dotprod)
+.equ G_MMB_FN,     712     // mm_batch kernel
+.equ G_OPT_NODP,   720
+.equ MM_CHUNK,     16      // rows per work unit
 .equ PB,           8       // prefill batch (tokens per weight pass), multiple of 4
 .equ G_SIZE,       1024
 
@@ -162,6 +167,25 @@ _start:
     ldr  x19, [sp]              // argc
     add  x20, sp, #8            // argv
     bl   install_fault_handler
+    // kernels: dotprod (SDOT) if the CPU has it (AT_HWCAP bit 20), else ARMv8.0
+    adr  x0, matmul_q8_v80
+    str  x0, [x28, #G_MM_FN]
+    adr  x0, mm_batch_v80
+    str  x0, [x28, #G_MMB_FN]
+    add  x0, x20, x19, lsl #3
+    add  x0, x0, #8             // envp
+1:  ldr  x1, [x0], #8
+    cbnz x1, 1b
+2:  ldp  x1, x2, [x0], #16      // auxv
+    cbz  x1, 3f
+    cmp  x1, #16                // AT_HWCAP
+    b.ne 2b
+    tbz  x2, #20, 3f            // HWCAP_ASIMDDP
+    adr  x0, matmul_q8_dp
+    str  x0, [x28, #G_MM_FN]
+    adr  x0, mm_batch_dp
+    str  x0, [x28, #G_MMB_FN]
+3:
     // defaults
     mov  x0, #64
     str  x0, [x28, #G_OPT_N]
@@ -248,6 +272,16 @@ _start:
     cbz  x0, 1f
     mov  x0, #1
     str  x0, [x28, #G_OPT_THINK]
+    add  x21, x21, #1
+    b    .Larg
+1:  mov  x0, x22
+    adr  x1, s_nodp
+    bl   streq
+    cbz  x0, 1f
+    adr  x0, matmul_q8_v80
+    str  x0, [x28, #G_MM_FN]
+    adr  x0, mm_batch_v80
+    str  x0, [x28, #G_MMB_FN]
     add  x21, x21, #1
     b    .Larg
 1:  mov  x0, x22
@@ -974,10 +1008,19 @@ quantize_q8:
     sadalp \acc\().4s, \t\().8h
 .endm
 
+// matmul_q8 / mm_batch dispatch to the kernel chosen at start (same results:
+// the dotprod kernel sums the same int8 products exactly, only faster)
+matmul_q8:
+    ldr  x9, [x28, #G_MM_FN]
+    br   x9
+mm_batch:
+    ldr  x9, [x28, #G_MMB_FN]
+    br   x9
+
 // matmul_q8(x0 out f32*, x1 W, x2 xq, x3 xs, x4 r0, x5 r1, x6 cols)
 // out[r] = sum_b (w_scale[r][b] * xs[b]) * dot(w[r][b], xq[b]),  r in [r0, r1)
 // cols must be a multiple of 128.
-matmul_q8:
+matmul_q8_v80:
     add  x7, x6, x6, lsr #4     // row bytes
     madd x8, x4, x7, x1         // row pointer
     add  x0, x0, x4, lsl #2
@@ -1016,6 +1059,60 @@ matmul_q8:
     add  x4, x4, #1
     b    1b
 9:  ret
+
+    .arch armv8.2-a+dotprod
+// One 32-value block with SDOT (ARMv8.2 dotprod): 4 int32 lanes of partial
+// sums; their total is the exact integer the BLK macro computes.
+.macro BLKDP acc, t, wa, wb, xa, xb
+    movi \acc\().16b, #0
+    sdot \acc\().4s, \wa\().16b, \xa\().16b
+    sdot \acc\().4s, \wb\().16b, \xb\().16b
+.endm
+
+// matmul_q8(x0 out f32*, x1 W, x2 xq, x3 xs, x4 r0, x5 r1, x6 cols)
+// out[r] = sum_b (w_scale[r][b] * xs[b]) * dot(w[r][b], xq[b]),  r in [r0, r1)
+// cols must be a multiple of 128.
+matmul_q8_dp:
+    add  x7, x6, x6, lsr #4     // row bytes
+    madd x8, x4, x7, x1         // row pointer
+    add  x0, x0, x4, lsl #2
+1:  cmp  x4, x5
+    b.hs 9f
+    mov  x9, x8                 // codes
+    add  x10, x8, x6            // fp16 scales
+    mov  x11, x2
+    mov  x12, x3
+    mov  x13, x6
+    movi v31.16b, #0
+    prfm pldl1keep, [x8, x7]
+2:  ld1  {v0.16b-v3.16b}, [x9], #64
+    ld1  {v4.16b-v7.16b}, [x11], #64
+    BLKDP v16, v17, v0, v1, v4, v5
+    BLKDP v18, v19, v2, v3, v6, v7
+    ld1  {v0.16b-v3.16b}, [x9], #64
+    ld1  {v4.16b-v7.16b}, [x11], #64
+    BLKDP v20, v21, v0, v1, v4, v5
+    BLKDP v22, v23, v2, v3, v6, v7
+    addp v16.4s, v16.4s, v18.4s
+    addp v20.4s, v20.4s, v22.4s
+    addp v16.4s, v16.4s, v20.4s // [b0, b1, b2, b3]
+    scvtf v16.4s, v16.4s
+    ld1  {v24.4h}, [x10], #8
+    fcvtl v24.4s, v24.4h
+    ld1  {v25.4s}, [x12], #16
+    fmul v24.4s, v24.4s, v25.4s
+    fmla v31.4s, v16.4s, v24.4s
+    subs x13, x13, #128
+    b.ne 2b
+    faddp v31.4s, v31.4s, v31.4s
+    faddp s31, v31.2s
+    str  s31, [x0], #4
+    add  x8, x8, x7
+    add  x4, x4, #1
+    b    1b
+9:  ret
+
+    .arch armv8-a
 
 // embed_row(x0 out f32*, x1 W, x2 row, x3 cols): dequantize one Q8_0 row
 embed_row:
@@ -1634,6 +1731,7 @@ run_parallel:
     stp  x19, x20, [sp, #16]
     str  x21, [sp, #32]
     str  x0, [x28, #G_JOB_FN]
+    str  xzr, [x28, #G_JOB_NEXT] // published by the release store of JOB_GEN
     ldr  x19, [x28, #G_NTHR]
     add  x20, x28, #G_JOB_DONE
     stlr wzr, [x20]
@@ -1681,46 +1779,63 @@ attn_parallel:
 
 // attn_share(x0 index): heads [i*H/n, (i+1)*H/n)
 attn_share:
-    stp  x29, x30, [sp, #-16]!
+    stp  x29, x30, [sp, #-32]!
     mov  x29, sp
-    ldr  x9, [x28, #G_NTHR]
+    str  x19, [sp, #16]
     ldr  x10, [x28, #G_NH]
     ldr  x11, [x28, #G_NKV]
     udiv x11, x10, x11
-    and  x11, x11, #1           // odd GQA group: split by heads
-    eor  x11, x11, #1           // even: split by head pairs (shift 1)
-    lsr  x10, x10, x11
-    mul  x2, x0, x10
-    udiv x2, x2, x9
-    add  x3, x0, #1
-    mul  x3, x3, x10
-    udiv x3, x3, x9
-    lsl  x2, x2, x11
-    lsl  x3, x3, x11
+    and  x11, x11, #1           // odd GQA group: units are heads
+    eor  x19, x11, #1           // even: units are head pairs (shift 1)
+1:  mov  x1, #1
+    bl   job_grab
+    ldr  x10, [x28, #G_NH]
+    lsr  x10, x10, x19
+    cmp  x0, x10
+    b.hs 9f
+    lsl  x2, x0, x19
+    mov  x3, #1
+    lsl  x3, x3, x19
+    add  x3, x2, x3
     ldr  x0, [x28, #G_JOB_LAYER]
     ldr  x1, [x28, #G_JOB_POS]
     bl   attention
-    ldp  x29, x30, [sp], #16
+    b    1b
+9:  ldr  x19, [sp, #16]
+    ldp  x29, x30, [sp], #32
     ret
 
-// mm_share(x0 index): rows [i*R/n, (i+1)*R/n) of the current job
+// job_grab(x1 step) -> x0 = previous G_JOB_NEXT (atomic fetch-add)
+job_grab:
+    add  x2, x28, #G_JOB_NEXT
+1:  ldaxr x0, [x2]
+    add  x3, x0, x1
+    stlxr w4, x3, [x2]
+    cbnz w4, 1b
+    ret
+
+// mm_share: take MM_CHUNK-row units until the job is done (fast cores take
+// more units; every row is still computed by exactly one thread)
 mm_share:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
-    ldr  x9, [x28, #G_NTHR]
+1:  mov  x1, #MM_CHUNK
+    bl   job_grab
     ldr  x10, [x28, #G_JOB_ROWS]
-    mul  x4, x0, x10
-    udiv x4, x4, x9
-    add  x5, x0, #1
-    mul  x5, x5, x10
-    udiv x5, x5, x9
+    cmp  x0, x10
+    b.hs 9f
+    mov  x4, x0
+    add  x5, x0, #MM_CHUNK
+    cmp  x5, x10
+    csel x5, x5, x10, ls
     ldr  x0, [x28, #G_JOB_OUT]
     ldr  x1, [x28, #G_JOB_W]
     ldr  x2, [x28, #G_XQ]
     ldr  x3, [x28, #G_XS]
     ldr  x6, [x28, #G_JOB_COLS]
     bl   matmul_q8
-    ldp  x29, x30, [sp], #16
+    b    1b
+9:  ldp  x29, x30, [sp], #16
     ret
 
 threads_start:
@@ -1940,21 +2055,20 @@ attnb_parallel:
 attnb_share:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
-    ldr  x9, [x28, #G_NTHR]
+1:  mov  x1, #1
+    bl   job_grab
     ldr  x10, [x28, #G_NH]
     lsr  x10, x10, #1
-    mul  x3, x0, x10
-    udiv x3, x3, x9
-    add  x4, x0, #1
-    mul  x4, x4, x10
-    udiv x4, x4, x9
-    lsl  x3, x3, #1
-    lsl  x4, x4, #1
+    cmp  x0, x10
+    b.hs 9f
+    lsl  x3, x0, #1
+    add  x4, x3, #2
     ldr  x0, [x28, #G_JOB_LAYER]
     ldr  x1, [x28, #G_JOB_POS]
     ldr  x2, [x28, #G_JOB_NB]
     bl   attnb_heads
-    ldp  x29, x30, [sp], #16
+    b    1b
+9:  ldp  x29, x30, [sp], #16
     ret
 
 // attnb_heads(x0 layer, x1 pos0, x2 nb, x3 first head, x4 end head): head pairs
@@ -2362,7 +2476,7 @@ forward:
 
 // mm_batch(x0 out, x1 W, x4 r0, x5 r1, x6 cols, x7 nb): token t's activations
 // at G_BXQ + t*maxk / G_BXS + t*maxk/8, its output at out + t*G_JOB_OSTR
-mm_batch:
+mm_batch_v80:
     stp  x29, x30, [sp, #-112]!
     mov  x29, sp
     stp  x19, x20, [sp, #16]
@@ -2441,23 +2555,126 @@ mm_batch:
     ldp  x29, x30, [sp], #112
     ret
 
-// mmb_share(x0 index): rows [i*R/n, (i+1)*R/n) of the current batch job
+    .arch armv8.2-a+dotprod
+.macro TOKBDP P, S, A
+    ld1  {v16.16b-v19.16b}, [\P], #64
+    BLKDP v20, v21, v0, v1, v16, v17
+    BLKDP v22, v21, v2, v3, v18, v19
+    ld1  {v16.16b-v19.16b}, [\P], #64
+    BLKDP v24, v21, v4, v5, v16, v17
+    BLKDP v25, v21, v6, v7, v18, v19
+    addp v20.4s, v20.4s, v22.4s
+    addp v24.4s, v24.4s, v25.4s
+    addp v20.4s, v20.4s, v24.4s
+    scvtf v20.4s, v20.4s
+    ld1  {v26.4s}, [\S], #16
+    fmul v26.4s, v30.4s, v26.4s
+    fmla \A\().4s, v20.4s, v26.4s
+.endm
+
+// mm_batch(x0 out, x1 W, x4 r0, x5 r1, x6 cols, x7 nb): token t's activations
+// at G_BXQ + t*maxk / G_BXS + t*maxk/8, its output at out + t*G_JOB_OSTR
+mm_batch_dp:
+    stp  x29, x30, [sp, #-112]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    stp  x23, x24, [sp, #48]
+    stp  x25, x26, [sp, #64]
+    stp  x27, x0, [sp, #80]
+    stp  x1, x7, [sp, #96]
+    add  x9, x6, x6, lsr #4     // row bytes
+    madd x10, x4, x9, x1        // row pointer
+    ldr  x24, [x28, #G_MAXK]    // xq stride
+    lsr  x25, x24, #3           // xs stride
+    ldr  x26, [x28, #G_JOB_OSTR]
+1:  cmp  x4, x5
+    b.hs 9f
+    mov  x22, #0                // token group start
+2:  ldr  x7, [sp, #104]
+    cmp  x22, x7
+    b.hs 8f
+    ldr  x13, [x28, #G_BXQ]
+    madd x13, x22, x24, x13
+    add  x14, x13, x24
+    add  x15, x14, x24
+    add  x16, x15, x24
+    ldr  x17, [x28, #G_BXS]
+    madd x17, x22, x25, x17
+    add  x18, x17, x25
+    add  x19, x18, x25
+    add  x20, x19, x25
+    mov  x11, x10               // codes
+    add  x12, x10, x6           // fp16 scales
+    mov  x21, x6
+    movi v27.16b, #0
+    movi v28.16b, #0
+    movi v29.16b, #0
+    movi v31.16b, #0
+3:  ld1  {v0.16b-v3.16b}, [x11], #64
+    ld1  {v4.16b-v7.16b}, [x11], #64
+    ld1  {v30.4h}, [x12], #8
+    fcvtl v30.4s, v30.4h
+    TOKBDP x13, x17, v27
+    TOKBDP x14, x18, v28
+    TOKBDP x15, x19, v29
+    TOKBDP x16, x20, v31
+    subs x21, x21, #128
+    b.ne 3b
+    // reduce and store the 4 tokens' outputs for this row
+    ldr  x0, [sp, #88]
+    add  x0, x0, x4, lsl #2
+    madd x0, x22, x26, x0
+    faddp v27.4s, v27.4s, v27.4s
+    faddp s27, v27.2s
+    str  s27, [x0]
+    add  x0, x0, x26
+    faddp v28.4s, v28.4s, v28.4s
+    faddp s28, v28.2s
+    str  s28, [x0]
+    add  x0, x0, x26
+    faddp v29.4s, v29.4s, v29.4s
+    faddp s29, v29.2s
+    str  s29, [x0]
+    add  x0, x0, x26
+    faddp v31.4s, v31.4s, v31.4s
+    faddp s31, v31.2s
+    str  s31, [x0]
+    add  x22, x22, #4
+    b    2b
+8:  add  x10, x10, x9
+    add  x4, x4, #1
+    b    1b
+9:  ldp  x27, x0, [sp, #80]
+    ldp  x25, x26, [sp, #64]
+    ldp  x23, x24, [sp, #48]
+    ldp  x21, x22, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #112
+    ret
+
+    .arch armv8-a
+
+// mmb_share: dynamic MM_CHUNK-row units of the current batch job
 mmb_share:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
-    ldr  x9, [x28, #G_NTHR]
+1:  mov  x1, #MM_CHUNK
+    bl   job_grab
     ldr  x10, [x28, #G_JOB_ROWS]
-    mul  x4, x0, x10
-    udiv x4, x4, x9
-    add  x5, x0, #1
-    mul  x5, x5, x10
-    udiv x5, x5, x9
+    cmp  x0, x10
+    b.hs 9f
+    mov  x4, x0
+    add  x5, x0, #MM_CHUNK
+    cmp  x5, x10
+    csel x5, x5, x10, ls
     ldr  x0, [x28, #G_JOB_OUT]
     ldr  x1, [x28, #G_JOB_W]
     ldr  x6, [x28, #G_JOB_COLS]
     ldr  x7, [x28, #G_JOB_NB]
     bl   mm_batch
-    ldp  x29, x30, [sp], #16
+    b    1b
+9:  ldp  x29, x30, [sp], #16
     ret
 
 // mmb_parallel(x0 out, x1 W, x4 rows, x6 cols, x7 nb, x5 out stride bytes)
@@ -3469,6 +3686,7 @@ s_c:     .asciz "-c"
 s_think: .asciz "--think"
 s_stats: .asciz "--stats"
 s_chat:  .asciz "--chat"
+s_nodp:  .asciz "--no-dotprod"
 s_sfile: .asciz "-S"
 msg_sfile: .asciz "error: cannot read the -S system prompt file\n"
 s_eot:   .byte 0x1e
