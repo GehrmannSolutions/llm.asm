@@ -132,6 +132,7 @@
 .equ G_JOB_NB,     664
 .equ G_JOB_OSTR,   672
 .equ G_OPT_SFILE,  680
+.equ G_ATTB,       688     // PB x nh score rows for batched attention
 .equ PB,           8       // prefill batch (tokens per weight pass), multiple of 4
 .equ G_SIZE,       1024
 
@@ -139,6 +140,12 @@
     movz w9, #((\imm) & 0xffff)
     movk w9, #(((\imm) >> 16) & 0xffff), lsl #16
     dup  \vreg\().4s, w9
+.endm
+
+// per-token helper: x = base + t * stride
+.macro TPTR rd, gslot, t, stride
+    ldr  x15, [x28, #\gslot]
+    madd \rd, \t, \stride, x15
 .endm
 
 .macro FMOVC sreg, imm
@@ -834,6 +841,13 @@ alloc_buffers:
     lsr  x0, x0, #3
     bl   alloc
     str  x0, [x28, #G_BXS]
+    ldr  x0, [x28, #G_ATT_STRIDE]
+    ldr  x1, [x28, #G_NH]
+    mul  x0, x0, x1
+    mov  x1, #PB
+    mul  x0, x0, x1
+    bl   alloc
+    str  x0, [x28, #G_ATTB]
     // RoPE inverse frequencies: invf[i] = theta^(-2i/hd), in double.
     // theta^(2/hd) = theta^(1/(hd/2)) by repeated square roots (hd is 2^k).
     ldr  s0, [x28, #G_THETA]
@@ -1778,6 +1792,7 @@ attn_block:
     stp  x21, x22, [sp, #32]
     stp  x23, x24, [sp, #48]
     str  x25, [sp, #64]
+    str  x2, [sp, #72]          // 0: prepare only (batched prefill)
     mov  x19, x0
     mov  x20, x1
     ldr  x22, [x28, #G_LAYERS]
@@ -1837,14 +1852,335 @@ attn_block:
     subs x8, x8, #4
     b.ne 3b
     // attention -> XB
+    ldr  x0, [sp, #72]
+    cbz  x0, 8f
     mov  x0, x19
     mov  x1, x20
     bl   attn_parallel
-    ldr  x25, [sp, #64]
+8:  ldr  x25, [sp, #64]
     ldp  x23, x24, [sp, #48]
     ldp  x21, x22, [sp, #32]
     ldp  x19, x20, [sp, #16]
     ldp  x29, x30, [sp], #80
+    ret
+
+
+// ================================================================ batched attention
+// attnb_parallel(x0 layer, x1 pos0, x2 nb): attention of nb prompt tokens at
+// pos0.. (their K/V already in the cache). Token b sees positions <= pos0+b.
+// q from G_BQKV, out to G_BXB, score rows in G_ATTB. Each token/head runs the
+// same instruction sequence as attention()/attn_pair over positions in the same
+// order, so results are bit-identical; only the K/V rows are shared, so they
+// come from memory once per batch instead of once per token.
+attnb_parallel:
+    stp  x29, x30, [sp, #-48]!
+    mov  x29, sp
+    ldr  x9, [x28, #G_NH]
+    ldr  x10, [x28, #G_NKV]
+    udiv x9, x9, x10
+    tbz  x9, #0, 5f
+    // odd GQA group: one token at a time through attention()
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    mov  x19, x0
+    mov  x20, x1
+    mov  x21, x2
+    mov  x22, #0
+1:  cmp  x22, x21
+    b.hs 2f
+    ldr  x0, [x28, #G_QDIM]
+    ldr  x1, [x28, #G_KVDIM]
+    add  x0, x0, x1, lsl #1
+    lsl  x0, x0, #2
+    TPTR x0, G_BQKV, x22, x0
+    str  x0, [x28, #G_QKV]
+    ldr  x0, [x28, #G_MAXK]
+    lsl  x0, x0, #2
+    TPTR x0, G_BXB, x22, x0
+    str  x0, [x28, #G_XB]
+    mov  x0, x19
+    add  x1, x20, x22
+    bl   attn_parallel
+    add  x22, x22, #1
+    b    1b
+2:  ldp  x21, x22, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    b    9f
+5:  str  x0, [x28, #G_JOB_LAYER]
+    str  x1, [x28, #G_JOB_POS]
+    str  x2, [x28, #G_JOB_NB]
+    ldr  x9, [x28, #G_NTHR]
+    cmp  x9, #1
+    b.hi 1f
+    mov  x3, #0
+    ldr  x4, [x28, #G_NH]
+    bl   attnb_heads
+    b    9f
+1:  adr  x0, attnb_share
+    bl   run_parallel
+9:  ldp  x29, x30, [sp], #48
+    ret
+
+// attnb_share(x0 index): head range by pairs, like attn_share
+attnb_share:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    ldr  x9, [x28, #G_NTHR]
+    ldr  x10, [x28, #G_NH]
+    lsr  x10, x10, #1
+    mul  x3, x0, x10
+    udiv x3, x3, x9
+    add  x4, x0, #1
+    mul  x4, x4, x10
+    udiv x4, x4, x9
+    lsl  x3, x3, #1
+    lsl  x4, x4, #1
+    ldr  x0, [x28, #G_JOB_LAYER]
+    ldr  x1, [x28, #G_JOB_POS]
+    ldr  x2, [x28, #G_JOB_NB]
+    bl   attnb_heads
+    ldp  x29, x30, [sp], #16
+    ret
+
+// attnb_heads(x0 layer, x1 pos0, x2 nb, x3 first head, x4 end head): head pairs
+// (GQA group even; forward_batch checks). Registers:
+//   x19 pos0, x20 nb, x21 hd, x22 kv row stride (bytes), x23 K base, x24 V base,
+//   x25 head, x26 kv head offset, x27 q/out/row stride table on the stack
+attnb_heads:
+    stp  x29, x30, [sp, #-176]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    stp  x23, x24, [sp, #48]
+    stp  x25, x26, [sp, #64]
+    stp  x27, x4, [sp, #80]     // [88] end head
+    stp  d8, d9, [sp, #96]
+    stp  d10, d11, [sp, #112]
+    // [128] q stride, [136] out stride, [144] att row stride, [152] maxima base
+    mov  x19, x1
+    mov  x20, x2
+    mov  x25, x3
+    ldr  x21, [x28, #G_HD]
+    ldr  x22, [x28, #G_KVDIM]
+    ldr  x5, [x28, #G_CTX]
+    mul  x5, x5, x0
+    mul  x5, x5, x22
+    lsl  x5, x5, #2
+    ldr  x23, [x28, #G_KC]
+    add  x23, x23, x5
+    ldr  x24, [x28, #G_VC]
+    add  x24, x24, x5
+    lsl  x22, x22, #2           // row stride bytes
+    ldr  x0, [x28, #G_QDIM]
+    ldr  x1, [x28, #G_KVDIM]
+    add  x0, x0, x1, lsl #1
+    lsl  x0, x0, #2
+    str  x0, [sp, #128]
+    ldr  x0, [x28, #G_MAXK]
+    lsl  x0, x0, #2
+    str  x0, [sp, #136]
+    ldr  x0, [x28, #G_ATT_STRIDE]
+    str  x0, [sp, #144]
+    ucvtf s8, x21
+    fsqrt s8, s8
+    fmov s0, #1.0
+    fdiv s8, s0, s8
+    sub  sp, sp, #(PB * 8 * 2)  // per token: max A, max B, 1/sum A, 1/sum B (4 x f32)
+.Lab_pair:
+    ldr  x0, [sp, #(PB * 16) + 88]
+    cmp  x25, x0
+    b.hs .Lab_done
+    ldr  x0, [x28, #G_NH]
+    ldr  x1, [x28, #G_NKV]
+    udiv x2, x0, x1
+    udiv x26, x25, x2
+    mul  x26, x26, x21
+    lsl  x26, x26, #2           // kv head byte offset
+    // maxima = -FLT_MAX
+    movz w10, #0xf149
+    movk w10, #0xff7f, lsl #16
+    mov  x0, #0
+1:  cmp  x0, x20
+    b.hs 2f
+    add  x1, sp, x0, lsl #4
+    str  w10, [x1]
+    str  w10, [x1, #4]
+    add  x0, x0, #1
+    b    1b
+2:  // scores: t over all positions the batch needs
+    mov  x27, #0                // t
+3:  add  x0, x19, x20
+    cmp  x27, x0
+    b.hs 10f
+    add  x8, x23, x26
+    madd x8, x27, x22, x8       // K row
+    // first token that sees t: b >= t - pos0
+    subs x9, x27, x19
+    csel x9, x9, xzr, gt
+4:  cmp  x9, x20
+    b.hs 9f
+    // q A / q B of token b, score rows A / B
+    ldr  x10, [x28, #G_BQKV]
+    ldr  x11, [sp, #(PB * 16) + 128]
+    madd x10, x9, x11, x10
+    mul  x11, x25, x21
+    add  x10, x10, x11, lsl #2  // q A
+    add  x13, x10, x21, lsl #2  // q B
+    mov  x11, x8
+    mov  x12, x21
+    movi v0.16b, #0
+    movi v1.16b, #0
+    movi v16.16b, #0
+    movi v17.16b, #0
+5:  ld1  {v4.4s, v5.4s}, [x11], #32
+    ld1  {v2.4s, v3.4s}, [x10], #32
+    ld1  {v18.4s, v19.4s}, [x13], #32
+    fmla v0.4s, v2.4s, v4.4s
+    fmla v1.4s, v3.4s, v5.4s
+    fmla v16.4s, v18.4s, v4.4s
+    fmla v17.4s, v19.4s, v5.4s
+    subs x12, x12, #8
+    b.ne 5b
+    fadd v0.4s, v0.4s, v1.4s
+    faddp v0.4s, v0.4s, v0.4s
+    faddp s0, v0.2s
+    fmul s0, s0, s8
+    fadd v16.4s, v16.4s, v17.4s
+    faddp v16.4s, v16.4s, v16.4s
+    faddp s16, v16.2s
+    fmul s16, s16, s8
+    bl   .Lab_rows              // x14 row A, x15 row B of token x9
+    str  s0, [x14, x27, lsl #2]
+    str  s16, [x15, x27, lsl #2]
+    add  x1, sp, x9, lsl #4
+    ldr  s1, [x1]
+    fmax s1, s1, s0
+    str  s1, [x1]
+    ldr  s1, [x1, #4]
+    fmax s1, s1, s16
+    str  s1, [x1, #4]
+    add  x9, x9, #1
+    b    4b
+9:  add  x27, x27, #1
+    b    3b
+10: // softmax per token and head, then p = score * (1/sum) in place
+    mov  x9, #0
+11: cmp  x9, x20
+    b.hs 14f
+    bl   .Lab_rows
+    add  x1, x19, x9
+    add  x1, x1, #1             // n = pos0 + b + 1
+    stp  x9, x14, [sp, #-32]!
+    stp  x15, x1, [sp, #16]
+    mov  x0, x14
+    add  x2, sp, #32
+    add  x2, x2, x9, lsl #4
+    ldr  s0, [x2]
+    bl   att_softmax
+    ldp  x15, x1, [sp, #16]
+    ldp  x9, x14, [sp]
+    add  x2, sp, #32
+    add  x2, x2, x9, lsl #4
+    str  s0, [x2, #8]
+    mov  x0, x15
+    ldr  s0, [x2, #4]
+    bl   att_softmax
+    ldp  x15, x1, [sp, #16]
+    ldp  x9, x14, [sp], #32
+    add  x2, sp, x9, lsl #4
+    str  s0, [x2, #12]
+    ldr  s20, [x2, #8]
+    ldr  s21, [x2, #12]
+    mov  x7, #0
+12: cmp  x7, x1
+    b.hs 13f
+    ldr  s0, [x14, x7, lsl #2]
+    fmul s0, s0, s20
+    str  s0, [x14, x7, lsl #2]
+    ldr  s0, [x15, x7, lsl #2]
+    fmul s0, s0, s21
+    str  s0, [x15, x7, lsl #2]
+    add  x7, x7, #1
+    b    12b
+13: add  x9, x9, #1
+    b    11b
+14: // out = 0
+    mov  x9, #0
+15: cmp  x9, x20
+    b.hs 17f
+    bl   .Lab_out               // x10 out A of token x9
+    lsl  x1, x21, #1
+16: stp  xzr, xzr, [x10], #16
+    subs x1, x1, #4
+    b.ne 16b
+    add  x9, x9, #1
+    b    15b
+17: // out_b += p_b(t) * V_t, t ascending; each V row once for the batch
+    mov  x27, #0
+18: add  x0, x19, x20
+    cmp  x27, x0
+    b.hs 23f
+    add  x8, x24, x26
+    madd x8, x27, x22, x8       // V row
+    subs x9, x27, x19
+    csel x9, x9, xzr, gt
+19: cmp  x9, x20
+    b.hs 22f
+    bl   .Lab_rows
+    ldr  s0, [x14, x27, lsl #2]
+    dup  v0.4s, v0.s[0]
+    ldr  s16, [x15, x27, lsl #2]
+    dup  v16.4s, v16.s[0]
+    bl   .Lab_out
+    add  x13, x10, x21, lsl #2  // out B
+    mov  x11, x8
+    mov  x12, x21
+20: ld1  {v3.4s, v4.4s}, [x11], #32
+    ld1  {v1.4s, v2.4s}, [x10]
+    fmla v1.4s, v3.4s, v0.4s
+    fmla v2.4s, v4.4s, v0.4s
+    st1  {v1.4s, v2.4s}, [x10], #32
+    ld1  {v5.4s, v6.4s}, [x13]
+    fmla v5.4s, v3.4s, v16.4s
+    fmla v6.4s, v4.4s, v16.4s
+    st1  {v5.4s, v6.4s}, [x13], #32
+    subs x12, x12, #8
+    b.ne 20b
+    add  x9, x9, #1
+    b    19b
+22: add  x27, x27, #1
+    b    18b
+23: add  x25, x25, #2
+    b    .Lab_pair
+.Lab_done:
+    add  sp, sp, #(PB * 8 * 2)
+    ldp  d10, d11, [sp, #112]
+    ldp  d8, d9, [sp, #96]
+    ldp  x27, x4, [sp, #80]
+    ldp  x25, x26, [sp, #64]
+    ldp  x23, x24, [sp, #48]
+    ldp  x21, x22, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #176
+    ret
+// .Lab_rows: x14/x15 = score rows A/B of token x9, head x25 (uses x0, x1)
+.Lab_rows:
+    ldr  x14, [x28, #G_ATTB]
+    ldr  x0, [x28, #G_NH]
+    mul  x0, x0, x9
+    add  x0, x0, x25            // row index = b * nh + head
+    ldr  x1, [x28, #G_ATT_STRIDE]
+    madd x14, x0, x1, x14
+    add  x15, x14, x1
+    ret
+// .Lab_out: x10 = out A of token x9, head x25 (uses x0, x1)
+.Lab_out:
+    ldr  x10, [x28, #G_BXB]
+    ldr  x0, [x28, #G_MAXK]
+    lsl  x0, x0, #2
+    madd x10, x9, x0, x10
+    mul  x1, x25, x21
+    add  x10, x10, x1, lsl #2
     ret
 
 // ================================================================ forward
@@ -1898,6 +2234,7 @@ forward:
     bl   mm_parallel
     mov  x0, x19
     mov  x1, x20
+    mov  x2, #1
     bl   attn_block
     // o projection
     ldr  x0, [x28, #G_XQ]
@@ -2134,11 +2471,6 @@ mmb_parallel:
 // Every per-token step is the same code as forward, so the KV cache ends up
 // bit-identical to nb calls of forward.
 
-// per-token helper: x = base + t * stride
-.macro TPTR rd, gslot, t, stride
-    ldr  x15, [x28, #\gslot]
-    madd \rd, \t, \stride, x15
-.endm
 
 forward_batch:
     stp  x29, x30, [sp, #-128]!
@@ -2197,32 +2529,40 @@ forward_batch:
     ldr  x6, [x28, #G_DIM]
     mov  x7, x21
     bl   mmb_parallel
-    // attention per token, in position order
+    // QK norm, RoPE and K/V for every token of the batch, in position order
     mov  x24, #0
 5:  cmp  x24, x21
-    b.hs 6f
+    b.hs 51f
     ldr  x0, [x28, #G_QDIM]
     ldr  x1, [x28, #G_KVDIM]
     add  x0, x0, x1, lsl #1
     lsl  x0, x0, #2
     TPTR x0, G_BQKV, x24, x0
     str  x0, [x28, #G_QKV]
-    ldr  x0, [x28, #G_MAXK]
-    lsl  x0, x0, #2
-    TPTR x0, G_BXB, x24, x0
-    str  x0, [x28, #G_XB]
     add  x0, x20, x24
     bl   rope_tables
     mov  x0, x19
     add  x1, x20, x24
+    mov  x2, #0
     bl   attn_block
-    // quantize this token's attention output for the o projection
+    add  x24, x24, #1
+    b    5b
+51: // attention for all tokens: each K/V row is read once for the whole batch
+    mov  x0, x19
+    mov  x1, x20
+    mov  x2, x21
+    bl   attnb_parallel
+    mov  x24, #0
+52: cmp  x24, x21
+    b.hs 6f
+    ldr  x1, [x28, #G_MAXK]
+    lsl  x1, x1, #2
+    TPTR x1, G_BXB, x24, x1
     mov  x0, x24
-    ldr  x1, [x28, #G_XB]
     ldr  x2, [x28, #G_QDIM]
     bl   fb_quant_tok
     add  x24, x24, #1
-    b    5b
+    b    52b
 6:  ldp  x0, x1, [sp, #96]
     str  x0, [x28, #G_QKV]
     str  x1, [x28, #G_XB]
