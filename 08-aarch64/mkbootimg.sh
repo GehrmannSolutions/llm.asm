@@ -38,7 +38,8 @@ for w in $DROP_CMDLINE; do cmdline="$(echo " $cmdline " | sed "s# $w # #g")"; do
 cmdline="$(echo $cmdline) llm.top=$LLM_TOP llm.bottom=$LLM_BOTTOM"
 
 root="$work/root"
-mkdir -p "$root"/{dev,proc,sys,data,config}
+mkdir -p "$root"/{dev,proc,sys,data,config,agent}
+install -m 644 "$here"/agent/*.txt "$root/agent/"
 install -m 755 "$here/init" "$root/init"
 install -m 755 "$here/llm-a64" "$root/llm-a64"
 (cd "$root" && find . | sort | bsdtar --format newc --uid 0 --gid 0 -cf - -T - | gzip -9 > "$work/ramdisk")

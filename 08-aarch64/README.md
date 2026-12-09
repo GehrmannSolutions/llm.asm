@@ -53,6 +53,26 @@ of the phone's own boot or recovery partition:
 fastboot boot llm-lithium.img           # from RAM, nothing is flashed
 ```
 
+**The phone manages itself.** The model runs as an agent: [`agent/system.txt`](agent/system.txt)
+gives it three tools in Qwen3's native format (`list_dir`, `read_file`, `write_file`),
+and at boot it gets the exploration task in [`agent/init.txt`](agent/init.txt). `/init`
+executes every `<tool_call>` and answers with `<tool_response>` until the model replies
+without one; every later question goes through the same loop, so the model can also
+change settings when asked. It may read and write anything except battery, charging and
+thermal protection (fire risk). [`tools/agent-proto.py`](tools/agent-proto.py) runs the
+same loop from a laptop over adb, for prompt work. First boot on the Mi MIX:
+
+```
+  [tool] read_file /proc/cpuinfo
+  [tool] read_file /proc/meminfo
+  [tool] list_dir /sys/class/power_supply
+  [tool] list_dir /sys/class/graphics
+  [tool] list_dir /sys/class/input
+CPU: Qualcomm Technologies, Inc MSM8996pro
+Memory: 5850468 kB
+Battery: unknown
+```
+
 **New phone?** [`PORTING_AGENT_PROMPT.md`](PORTING_AGENT_PROMPT.md) is the porting prompt for a laptop-side agent: hand it to a
 coding agent with the phone attached, and it walks through identification,
 kernel dump, profile, boot, the `/hw` report and the usual fixes.

@@ -131,6 +131,7 @@
 .equ G_BXS,        656     // PB x maxk/32 f32
 .equ G_JOB_NB,     664
 .equ G_JOB_OSTR,   672
+.equ G_OPT_SFILE,  680
 .equ PB,           8       // prefill batch (tokens per weight pass), multiple of 4
 .equ G_SIZE,       1024
 
@@ -189,6 +190,13 @@ _start:
     bl   streq
     cbz  x0, 1f
     str  x24, [x28, #G_OPT_SYS]
+    add  x21, x21, #2
+    b    .Larg
+1:  mov  x0, x22
+    adr  x1, s_sfile
+    bl   streq
+    cbz  x0, 1f
+    str  x24, [x28, #G_OPT_SFILE]
     add  x21, x21, #2
     b    .Larg
 1:  mov  x0, x22
@@ -258,6 +266,9 @@ _start:
     cbnz x0, 1f
     ldr  x0, [x28, #G_OPT_PROMPT]
     cbz  x0, .Lusage
+1:  ldr  x0, [x28, #G_OPT_SFILE]
+    cbz  x0, 1f
+    bl   load_sys_file
 1:
     bl   model_load
     bl   alloc_buffers
@@ -2331,6 +2342,148 @@ read_line:
     ldp  x29, x30, [sp], #32
     ret
 
+
+// load_sys_file: system prompt from the -S file (up to 64 KiB)
+load_sys_file:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    mov  x0, #65536
+    bl   alloc
+    mov  x19, x0
+    mov  x0, #AT_FDCWD
+    ldr  x1, [x28, #G_OPT_SFILE]
+    mov  x2, #0
+    mov  x3, #0
+    mov  x8, #SYS_openat
+    svc  #0
+    cmp  x0, #0
+    b.lt 8f
+    mov  x20, x0
+    mov  x1, x19
+    mov  x2, #65535
+    mov  x8, #SYS_read
+    svc  #0
+    cmp  x0, #0
+    b.le 8f
+    strb wzr, [x19, x0]
+    str  x19, [x28, #G_OPT_SYS]
+    mov  x0, x20
+    mov  x8, #SYS_close
+    svc  #0
+    b    9f
+8:  adr  x0, msg_sfile
+    b    die
+9:  ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+// unescape(x0 str): "\n" -> newline, "\\" -> "\" in place -> x0 new length
+unescape:
+    mov  x1, x0                 // read
+    mov  x2, x0                 // write
+1:  ldrb w3, [x1], #1
+    cbz  w3, 9f
+    cmp  w3, #'\\'
+    b.ne 2f
+    ldrb w4, [x1]
+    cmp  w4, #'n'
+    b.ne 3f
+    mov  w3, #10
+    add  x1, x1, #1
+    b    2f
+3:  cmp  w4, #'\\'
+    b.ne 2f
+    add  x1, x1, #1
+2:  strb w3, [x2], #1
+    b    1b
+9:  strb wzr, [x2]
+    sub  x0, x2, x0
+    ret
+
+// special_at(x0 text, x1 bytes left) -> x0 token id of a special/added token
+// whose text starts here (ids from TOK_ENDOFTEXT up), x1 its length; x0 = -1 if none
+special_at:
+    ldrb w2, [x0]
+    cmp  w2, #'<'
+    b.ne 8f
+    ldr  x3, [x28, #G_TOFF]
+    ldr  x4, [x28, #G_TBYTES]
+    ldr  x5, [x28, #G_VOCAB]
+    movz x6, #(TOK_ENDOFTEXT & 0xffff)
+    movk x6, #(TOK_ENDOFTEXT >> 16), lsl #16
+1:  cmp  x6, x5
+    b.hs 8f
+    add  x7, x3, x6, lsl #2
+    ldp  w8, w9, [x7]
+    sub  w9, w9, w8             // length
+    cbz  w9, 4f
+    cmp  x9, x1
+    b.hi 4f
+    add  x10, x4, x8            // token bytes
+    mov  x11, #0
+2:  cmp  x11, x9
+    b.hs 3f
+    ldrb w12, [x10, x11]
+    ldrb w13, [x0, x11]
+    cmp  w12, w13
+    b.ne 4f
+    add  x11, x11, #1
+    b    2b
+3:  mov  x0, x6
+    mov  x1, x9
+    ret
+4:  add  x6, x6, #1
+    b    1b
+8:  mov  x0, #-1
+    ret
+
+// bpe_special(x0 text, x1 len, x2 out u32*) -> x0 count: byte-level BPE on the
+// plain stretches, special tokens (<|im_start|>, <tool_call>, ...) by their id
+bpe_special:
+    stp  x29, x30, [sp, #-80]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    stp  x23, x24, [sp, #48]
+    mov  x19, x0                // segment start
+    add  x20, x0, x1            // end
+    mov  x21, x2                // out
+    mov  x22, #0                // count
+    mov  x23, x0                // scan
+1:  cmp  x23, x20
+    b.hs 7f
+    mov  x0, x23
+    sub  x1, x20, x23
+    bl   special_at
+    cmn  x0, #1
+    b.ne 2f
+    add  x23, x23, #1
+    b    1b
+2:  stp  x0, x1, [sp, #64]
+    // plain text before it
+    mov  x0, x19
+    sub  x1, x23, x19
+    add  x2, x21, x22, lsl #2
+    bl   bpe
+    add  x22, x22, x0
+    ldp  x0, x1, [sp, #64]
+    str  w0, [x21, x22, lsl #2]
+    add  x22, x22, #1
+    add  x23, x23, x1
+    mov  x19, x23
+    b    1b
+7:  mov  x0, x19
+    sub  x1, x20, x19
+    add  x2, x21, x22, lsl #2
+    bl   bpe
+    add  x0, x22, x0
+    ldp  x23, x24, [sp, #48]
+    ldp  x21, x22, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #80
+    ret
+
 // ================================================================ chat mode
 // --chat: the model stays loaded and keeps its KV cache. The system prompt
 // (-s) is prefilled once. Each stdin line is one user turn; the answer goes
@@ -2373,12 +2526,12 @@ run_chat:
     TOKPUSH TOK_NL
     ldr  x0, [x28, #G_OPT_SYS]
     bl   strlen
-    cmp  x0, #(MAX_PROMPT / 2)
+    cmp  x0, #(MAX_PROMPT - 512)
     b.hs .Lrc_long
     mov  x1, x0
     ldr  x0, [x28, #G_OPT_SYS]
     add  x2, x19, x20, lsl #2
-    bl   bpe
+    bl   bpe_special
     add  x20, x20, x0
     TOKPUSH TOK_IM_END
     TOKPUSH TOK_NL
@@ -2408,9 +2561,11 @@ run_chat:
     cmp  x23, #(MAX_PROMPT - 64)
     b.hs .Lrc_skip
     ldr  x0, [x28, #G_LINE]
-    mov  x1, x23
+    bl   unescape
+    mov  x1, x0
+    ldr  x0, [x28, #G_LINE]
     add  x2, x19, x20, lsl #2
-    bl   bpe
+    bl   bpe_special
     add  x20, x20, x0
     TOKPUSH TOK_IM_END
     TOKPUSH TOK_NL
@@ -2741,6 +2896,8 @@ s_c:     .asciz "-c"
 s_think: .asciz "--think"
 s_stats: .asciz "--stats"
 s_chat:  .asciz "--chat"
+s_sfile: .asciz "-S"
+msg_sfile: .asciz "error: cannot read the -S system prompt file\n"
 s_eot:   .byte 0x1e
 msg_turn_long: .asciz "[turn too long for the context]\n"
 s_dot:   .asciz "."

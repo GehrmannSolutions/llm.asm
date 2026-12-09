@@ -114,7 +114,7 @@
 .equ S_POLL,     896            // pollfd x 16 (128)
 .equ S_EV,       1024           // input_event batch (24 x 32 = 768)
 .equ S_BUF,      2048           // 1 KiB pipe buffer
-.equ S_PROMPT,   3072           // 1 KiB prompt
+.equ S_PROMPT,   16384          // 8 KiB prompt / tool responses
 .equ S_INPUT,    4096           // 512 B keyboard line
 .equ S_PATH,     4608           // 256 B path scratch
 .equ S_PATH2,    4864           // 256 B path scratch
@@ -124,7 +124,17 @@
 .equ S_BLPATH,   5376           // 256 B backlight brightness path
 .equ S_TMP,      8192           // 4 KiB file / dirent scratch
 .equ S_SYS,      12288          // 2 KiB system prompt for the model
-.equ S_SIZE,     16384
+.equ S_ANS,      24576          // 8 KiB captured model answer
+.equ S_ESC,      32768          // 16 KiB escaped line for the model
+.equ S_TOOLOUT,  49152          // 2 KiB tool result
+.equ S_JNAME,    51200          // 64 B
+.equ S_JPATH,    51264          // 256 B
+.equ S_JVAL,     51520          // 256 B
+.equ S_SIZE,     53248
+.equ S_ANSLEN,   488
+.equ S_QUIET,    496
+.equ S_NCALLS,   504
+.equ S_NUDGES,   464
 
 
 // SADDR rd, off: rd = x28 + off for any off below 16 MiB
@@ -183,7 +193,9 @@ _start:
     cbz  x0, .Lmain_loop
     bl   llm_start
     bl   load_prompt
-    bl   run_llm
+    mov  x0, #1
+    str  x0, [x28, #S_NUDGES]
+    bl   agent_turn
 .Lmain_loop:
     bl   show_ask
     bl   wait_line                  // S_PROMPT filled, x0 = length
@@ -213,7 +225,7 @@ _start:
     adr  x0, msg_nodata
     bl   con_puts
     b    .Lmain_loop
-2:  bl   run_llm
+2:  bl   agent_turn
     b    .Lmain_loop
 
 show_ask:
@@ -1592,7 +1604,7 @@ wait_line:
 tty_line:
     ldr  x0, [x28, #S_TTY]
     SADDR x1, S_PROMPT
-    mov  x2, #1000
+    mov  x2, #8000
     mov  x8, #SYS_read
     svc  #0
     cmp  x0, #0
@@ -2190,17 +2202,36 @@ cpu_report:
 load_prompt:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
+    adr  x0, f_agent_init
+    SADDR x1, S_PROMPT
+    mov  x2, #8000
+    bl   read_file
+    cmp  x0, #0
+    b.gt 8f
     adr  x0, f_prompt
     SADDR x1, S_PROMPT
     mov  x2, #1000
     bl   read_file
     SADDR x0, S_PROMPT
     bl   trim_nl
-    ldrb w0, [x28, #S_PROMPT]
+    SADDR x0, S_PROMPT
+    ldrb w0, [x0]
     cbnz w0, 9f
     SADDR x0, S_PROMPT
     adr  x1, s_default_prompt
     bl   strcpy
+    b    9f
+8:  SADDR x0, S_PROMPT          // strip trailing newlines
+    bl   strlen
+    SADDR x1, S_PROMPT
+1:  cbz  x0, 9f
+    sub  x2, x0, #1
+    ldrb w3, [x1, x2]
+    cmp  w3, #10
+    b.ne 9f
+    strb wzr, [x1, x2]
+    mov  x0, x2
+    b    1b
 9:  ldp  x29, x30, [sp], #16
     ret
 
@@ -2245,7 +2276,9 @@ run_llm:
     ldr  x0, [x28, #S_LLMPID]
     cbnz x0, 1f
     bl   llm_start
-1:  mov  w0, #C_YELLOW & 0xffff
+1:  ldr  x0, [x28, #S_QUIET]
+    cbnz x0, 7f
+    mov  w0, #C_YELLOW & 0xffff
     movk w0, #C_YELLOW >> 16, lsl #16
     str  w0, [x28, #S_FG]
     adr  x0, s_prompt_mark
@@ -2256,20 +2289,13 @@ run_llm:
     bl   con_puts
     bl   set_white
     bl   fb_flush
-    // prompt + newline to the model
-    SADDR x0, S_PROMPT
-    bl   strlen
-    SADDR x1, S_PROMPT
-    mov  w2, #10
-    strb w2, [x1, x0]
-    add  x2, x0, #1
+7:  // escaped prompt + newline to the model (one line per turn)
+    bl   escape_prompt              // -> x0 length in S_ESC
+    SADDR x1, S_ESC
+    mov  x2, x0
     ldr  w0, [x28, #S_PIPE + 4]
-    mov  x8, #SYS_write
-    svc  #0
-    SADDR x0, S_PROMPT
-    bl   strlen
-    SADDR x1, S_PROMPT
-    strb wzr, [x1, x0]
+    bl   write_fd_all
+    str  xzr, [x28, #S_ANSLEN]
 2:  ldr  w0, [x28, #S_PIPE2]
     SADDR x1, S_BUF
     mov  x2, #1024
@@ -2290,12 +2316,19 @@ run_llm:
     b    3b
 4:  SADDR x0, S_BUF
     mov  x1, x19
+    bl   ans_append
+    SADDR x0, S_BUF
+    mov  x1, x19
     bl   con_write
     bl   fb_flush
     bl   keys_check
     b    2b
-6:  SADDR x0, S_BUF             // write what came before the marker, done
+6:  str  x2, [sp, #24]          // write what came before the marker, done
+    SADDR x0, S_BUF
     mov  x1, x2
+    bl   ans_append
+    SADDR x0, S_BUF
+    ldr  x1, [sp, #24]
     bl   con_write
     bl   fb_flush
     b    9f
@@ -2354,8 +2387,6 @@ child:
     strb w2, [x3]
     adrp x1, argv
     add  x1, x1, :lo12:argv
-    SADDR x9, S_SYS
-    str  x9, [x1, #40]          // argv[5] = system prompt
     adr  x0, s_llm
     adrp x2, envp
     add  x2, x2, :lo12:envp
@@ -2366,6 +2397,355 @@ child:
     mov  x0, #127
     mov  x8, #SYS_exit
     svc  #0
+
+
+// ================================================================ agent
+// Every turn may contain Qwen3 tool calls:
+//   <tool_call>{"name": "...", "arguments": {"path": "...", "value": "..."}}</tool_call>
+// They are executed here and answered with <tool_response>...</tool_response>
+// until the model replies without a tool call (at most 8 rounds per turn).
+// Tools: list_dir, read_file (forgiving: a directory is listed, a file is
+// read), write_file. The model may change anything, with one hard limit:
+// battery, charging and thermal protection stay as they are (fire risk).
+
+// agent_turn: S_PROMPT is the user's message
+agent_turn:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    mov  x19, #8                // rounds left
+    ldr  x20, [x28, #S_NUDGES]  // nudges left (only the boot exploration has one)
+    str  xzr, [x28, #S_NUDGES]
+    str  xzr, [x28, #S_QUIET]
+1:  bl   run_llm
+    ldr  x0, [x28, #S_LLMPID]
+    cbz  x0, 9f                 // the model exited
+    bl   tool_calls             // builds the responses in S_PROMPT -> x0 count
+    cbnz x0, 3f
+    // final answer: one nudge if it still says "unknown"
+    cbz  x20, 9f
+    SADDR x0, S_ANS
+    adr  x1, s_unknown
+    bl   strstr
+    cbz  x0, 9f
+    sub  x20, x20, #1
+    SADDR x0, S_PROMPT
+    adr  x1, s_nudge
+    bl   strcpy
+    b    4f
+3:  subs x19, x19, #1
+    b.eq 9f
+4:  mov  x0, #1
+    str  x0, [x28, #S_QUIET]
+    b    1b
+9:  str  xzr, [x28, #S_QUIET]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+// ans_append(x0 buf, x1 len): add to S_ANS (NUL-terminated, bounded)
+ans_append:
+    ldr  x2, [x28, #S_ANSLEN]
+    SADDR x3, S_ANS
+1:  cbz  x1, 9f
+    mov  x4, #8000
+    cmp  x2, x4
+    b.hs 9f
+    ldrb w4, [x0], #1
+    strb w4, [x3, x2]
+    add  x2, x2, #1
+    sub  x1, x1, #1
+    b    1b
+9:  strb wzr, [x3, x2]
+    str  x2, [x28, #S_ANSLEN]
+    ret
+
+// escape_prompt -> x0 length: S_PROMPT with \ -> \\ and newline -> \n, plus a
+// final newline, into S_ESC
+escape_prompt:
+    SADDR x1, S_PROMPT
+    SADDR x2, S_ESC
+    mov  x3, x2
+1:  ldrb w4, [x1], #1
+    cbz  w4, 9f
+    cmp  w4, #13
+    b.eq 1b
+    cmp  w4, #10
+    b.ne 2f
+    mov  w5, #'\\'
+    strb w5, [x3], #1
+    mov  w4, #'n'
+    b    3f
+2:  cmp  w4, #'\\'
+    b.ne 3f
+    strb w4, [x3], #1
+3:  strb w4, [x3], #1
+    b    1b
+9:  mov  w4, #10
+    strb w4, [x3], #1
+    sub  x0, x3, x2
+    ret
+
+// write_fd_all(w0 fd, x1 buf, x2 len)
+write_fd_all:
+    mov  x3, x0
+1:  cbz  x2, 9f
+    mov  x0, x3
+    mov  x8, #SYS_write
+    svc  #0
+    cmp  x0, #0
+    b.le 9f
+    add  x1, x1, x0
+    sub  x2, x2, x0
+    b    1b
+9:  ret
+
+// strstr(x0 hay, x1 needle) -> x0 match or 0
+strstr:
+1:  ldrb w2, [x0]
+    cbz  w2, 8f
+    mov  x3, x0
+    mov  x4, x1
+2:  ldrb w5, [x4], #1
+    cbz  w5, 7f
+    ldrb w6, [x3], #1
+    cmp  w5, w6
+    b.eq 2b
+    add  x0, x0, #1
+    b    1b
+7:  ret
+8:  mov  x0, #0
+    ret
+
+// json_str(x0 text, x1 key "\"path\"", x2 dst, x3 max) -> x0 = 1 if found.
+// Finds key, then the next quoted string, copies it unescaped.
+json_str:
+    stp  x29, x30, [sp, #-48]!
+    mov  x29, sp
+    stp  x2, x3, [sp, #16]
+    bl   strstr
+    cbz  x0, 8f
+    ldr  x2, [sp, #16]
+1:  ldrb w4, [x0], #1           // skip the key and up to the opening quote
+    cbz  w4, 8f
+    cmp  w4, #':'
+    b.ne 1b
+2:  ldrb w4, [x0]
+    cbz  w4, 8f
+    cmp  w4, #' '
+    b.ne 10f
+    add  x0, x0, #1
+    b    2b
+10: cmp  w4, #'"'
+    b.eq 11f
+    // bare value (number, true, ...): copy up to , } or space
+    ldr  x3, [sp, #24]
+    sub  x3, x3, #1
+12: ldrb w4, [x0], #1
+    cbz  w4, 6f
+    cmp  w4, #','
+    b.eq 6f
+    cmp  w4, #'}'
+    b.eq 6f
+    cmp  w4, #' '
+    b.eq 6f
+    cbz  x3, 12b
+    strb w4, [x2], #1
+    sub  x3, x3, #1
+    b    12b
+11: add  x0, x0, #1
+    ldr  x3, [sp, #24]
+    sub  x3, x3, #1
+3:  ldrb w4, [x0], #1
+    cbz  w4, 6f
+    cmp  w4, #'"'
+    b.eq 6f
+    cmp  w4, #'\\'
+    b.ne 5f
+    ldrb w4, [x0], #1
+    cbz  w4, 6f
+    cmp  w4, #'n'
+    b.ne 5f
+    mov  w4, #10
+5:  cbz  x3, 3b
+    strb w4, [x2], #1
+    sub  x3, x3, #1
+    b    3b
+6:  strb wzr, [x2]
+    mov  x0, #1
+    b    9f
+8:  ldr  x2, [sp, #16]
+    strb wzr, [x2]
+    mov  x0, #0
+9:  ldp  x29, x30, [sp], #48
+    ret
+
+// tool_calls -> x0 number of calls found in S_ANS; their responses go to S_PROMPT
+tool_calls:
+    stp  x29, x30, [sp, #-48]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    str  x21, [sp, #32]
+    SADDR x19, S_ANS            // scan position
+    SADDR x20, S_PROMPT         // response write position
+    strb wzr, [x20]
+    mov  x21, #0
+1:  mov  x0, x19
+    adr  x1, s_tc_open
+    bl   strstr
+    cbz  x0, 9f
+    add  x19, x0, #11           // after "<tool_call>"
+    mov  x0, x19
+    adr  x1, s_tc_close
+    bl   strstr
+    cbz  x0, 9f
+    strb wzr, [x0]              // isolate this call's JSON
+    str  x0, [sp, #40]
+    mov  x0, x19
+    adr  x1, s_k_name
+    SADDR x2, S_JNAME
+    mov  x3, #64
+    bl   json_str
+    mov  x0, x19
+    adr  x1, s_k_path
+    SADDR x2, S_JPATH
+    mov  x3, #256
+    bl   json_str
+    mov  x0, x19
+    adr  x1, s_k_value
+    SADDR x2, S_JVAL
+    mov  x3, #256
+    bl   json_str
+    ldr  x0, [sp, #40]
+    mov  w1, #'<'
+    strb w1, [x0]               // restore
+    add  x19, x0, #12
+    bl   tool_exec              // -> S_TOOLOUT
+    // "<tool_response>\n" + out + "\n</tool_response>\n"
+    mov  x0, x20
+    adr  x1, s_tr_open
+    bl   strcpy
+    SADDR x1, S_TOOLOUT
+    bl   strcpy
+    adr  x1, s_tr_close
+    bl   strcpy
+    mov  x20, x0
+    add  x21, x21, #1
+    cmp  x21, #6
+    b.lo 1b
+9:  mov  x0, x21
+    ldr  x21, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #48
+    ret
+
+// tool_exec: S_JNAME / S_JPATH / S_JVAL -> S_TOOLOUT; shows the call in grey
+tool_exec:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x19, [sp, #16]
+    mov  w0, #C_GREY & 0xffff
+    movk w0, #C_GREY >> 16, lsl #16
+    str  w0, [x28, #S_FG]
+    adr  x0, s_tool_mark
+    bl   con_puts
+    SADDR x0, S_JNAME
+    bl   con_puts
+    adr  x0, s_space
+    bl   con_puts
+    SADDR x0, S_JPATH
+    bl   con_puts
+    adr  x0, s_nl
+    bl   con_puts
+    bl   set_white
+    SADDR x0, S_TOOLOUT
+    strb wzr, [x0]
+    SADDR x0, S_JNAME
+    adr  x1, s_write_file
+    bl   streq
+    cbnz x0, 5f
+    // list_dir / read_file: a directory is listed, a file is read
+    str  xzr, [sp, #24]
+    SADDR x0, S_JPATH
+    adr  x1, cb_tool_ls
+    bl   dir_iter_opened        // x0 = 1 if it was a directory
+    cbnz x0, 9f
+    SADDR x0, S_JPATH
+    SADDR x1, S_TOOLOUT
+    mov  x2, #900
+    bl   read_file
+    cmp  x0, #0
+    b.ge 9f
+    SADDR x0, S_TOOLOUT
+    adr  x1, s_err_open
+    bl   strcpy
+    b    9f
+5:  // write_file, except the protection paths
+    adr  x19, guard_list
+6:  ldr  x1, [x19], #8
+    cbz  x1, 7f
+    SADDR x0, S_JPATH
+    bl   strstr
+    cbz  x0, 6b
+    SADDR x0, S_TOOLOUT
+    adr  x1, s_err_guard
+    bl   strcpy
+    b    9f
+7:  SADDR x0, S_JPATH
+    SADDR x1, S_JVAL
+    bl   write_file
+    cmp  x0, #0
+    adr  x1, s_ok
+    adr  x2, s_err_write
+    csel x1, x1, x2, ge
+    SADDR x0, S_TOOLOUT
+    bl   strcpy
+9:  ldr  x19, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+// dir_iter_opened(x0 path, x1 cb) -> x0 = 1 if path is a directory (entries
+// passed to cb), 0 otherwise
+dir_iter_opened:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    stp  x0, x1, [sp, #16]
+    mov  x1, x0
+    mov  x0, #AT_FDCWD
+    movz x2, #0x4000            // O_DIRECTORY
+    mov  x3, #0
+    mov  x8, #SYS_openat
+    svc  #0
+    cmp  x0, #0
+    b.lt 8f
+    mov  x8, #SYS_close
+    svc  #0
+    ldp  x0, x1, [sp, #16]
+    bl   dir_iter
+    mov  x0, #1
+    b    9f
+8:  mov  x0, #0
+9:  ldp  x29, x30, [sp], #32
+    ret
+
+// cb_tool_ls(x0 name): append "name " to S_TOOLOUT (up to ~1500 bytes)
+cb_tool_ls:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x0, [sp, #16]
+    SADDR x0, S_TOOLOUT
+    bl   strlen
+    cmp  x0, #1500
+    b.hs 8f
+    SADDR x1, S_TOOLOUT
+    add  x0, x1, x0
+    ldr  x1, [sp, #16]
+    bl   strcpy
+    adr  x1, s_space
+    bl   strcpy
+8:  mov  x0, #0
+    ldp  x29, x30, [sp], #32
+    ret
 
 // ================================================================ data
     .align 3
@@ -2387,12 +2767,13 @@ s_llm:   .asciz "/llm-a64"
 s_m:     .asciz "-m"
 s_p:     .asciz "-p"
 s_s:     .asciz "-s"
+s_s_file: .asciz "-S"
 s_chat:  .asciz "--chat"
 s_n:     .asciz "-n"
 s_n_val: .asciz "400"
 s_t:     .asciz "-t"
 s_c:     .asciz "-c"
-s_c_val: .asciz "1024"
+s_c_val: .asciz "4096"
 f_model: .asciz "/data/local/tmp/llmasm/qwen3-0.6b-q8_0.asmbin"
 f_prompt: .asciz "/data/local/tmp/llmasm/prompt.txt"
 s_default_prompt: .asciz "Introduce yourself in two sentences."
@@ -2465,6 +2846,30 @@ dev_ttygs0: .asciz "/dev/ttyGS0"
 cmd_fastboot: .asciz "/fastboot"
 cmd_reboot:   .asciz "/reboot"
 cmd_hw:       .asciz "/hw"
+f_agent_init: .asciz "/agent/init.txt"
+f_agent_sys:  .asciz "/agent/system.txt"
+s_unknown:    .asciz "nknown"
+s_nudge:      .asciz "Some items are still unknown. Use more tools to find them, then give the updated profile."
+s_tc_open:    .asciz "<tool_call>"
+s_tc_close:   .asciz "</tool_call>"
+s_tr_open:    .asciz "<tool_response>\n"
+s_tr_close:   .asciz "\n</tool_response>\n"
+s_k_name:     .asciz "\"name\""
+s_k_path:     .asciz "\"path\""
+s_k_value:    .asciz "\"value\""
+s_write_file: .asciz "write_file"
+s_tool_mark:  .asciz "  [tool] "
+s_nl:         .asciz "\n"
+s_ok:         .asciz "ok"
+s_err_open:   .asciz "error: cannot open"
+s_err_write:  .asciz "error: write failed"
+s_err_guard:  .asciz "refused: battery, charging and thermal protection stay unchanged"
+g_ps:  .asciz "power_supply"
+g_th:  .asciz "thermal"
+g_ch:  .asciz "charg"
+g_bat: .asciz "batt"
+    .align 3
+guard_list: .quad g_ps, g_th, g_ch, g_bat, 0
 cmd_cpu:      .asciz "/cpu"
 d_cpu:        .asciz "/sys/devices/system/cpu/cpu"
 s_online:     .asciz "/online"
@@ -2520,7 +2925,7 @@ font:
     .data
     .align 3
 argv:   // writable: [5] system prompt is set at run time
-    .quad s_llm, s_m, f_model, s_chat, s_s, 0, s_n, s_n_val, s_t, t_val, s_c, s_c_val, 0
+    .quad s_llm, s_m, f_model, s_chat, s_s_file, f_agent_sys, s_n, s_n_val, s_t, t_val, s_c, s_c_val, 0
 envp: .quad 0
 t_val: .asciz "4"
 
