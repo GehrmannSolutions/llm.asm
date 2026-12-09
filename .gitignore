@@ -21,3 +21,6 @@ __pycache__/
 08-aarch64/llm.o
 08-aarch64/llm-a64
 08-aarch64/*.out
+08-aarch64/init.o
+08-aarch64/init
+08-aarch64/llm-lithium.img

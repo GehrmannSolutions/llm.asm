@@ -9,12 +9,18 @@ endif
 AS := $(CROSS)as
 LD := $(CROSS)ld
 
-all: llm-a64
+all: llm-a64 init
 
 llm.o: llm.S
 	$(AS) -o $@ $<
 
 llm-a64: llm.o
+	$(LD) -static -s -z noexecstack -o $@ $<
+
+init.o: init.S font8x8.inc
+	$(AS) -o $@ $<
+
+init: init.o
 	$(LD) -static -s -z noexecstack -o $@ $<
 
 # Greedy-token parity against the x86-64 engine of 01-qwen3-inference.
@@ -29,6 +35,6 @@ test: llm-a64
 	cmp x86.out a64.out && echo "PASS: identical greedy output ($(N) tokens)"
 
 clean:
-	rm -f llm.o llm-a64 x86.out a64.out
+	rm -f llm.o llm-a64 init.o init x86.out a64.out llm-lithium.img
 
 .PHONY: all test clean
