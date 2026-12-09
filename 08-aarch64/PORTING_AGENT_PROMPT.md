@@ -1,4 +1,4 @@
-# Bring-up prompt: llm.asm on a new phone
+# Porting agent prompt: bring llm.asm up on a new phone (runs on the laptop)
 
 Give this file to a coding agent (for example Claude Code) on a Linux machine
 with the phone attached over USB. It is written as the agent's instructions.

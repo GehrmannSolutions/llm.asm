@@ -114,6 +114,14 @@
 .equ G_NPROMPT,    520
 .equ G_STACKS,     528
 .equ G_OPT_SYS,    536
+.equ G_JOB_FN,     544
+.equ G_JOB_LAYER,  552
+.equ G_JOB_POS,    560
+.equ G_OPT_CHAT,   568
+.equ G_SYSLEN,     576
+.equ G_LINE,       584
+.equ G_LBUF,       592
+.equ G_LBUFN,      600
 .equ G_SIZE,       1024
 
 .macro DUPC vreg, imm
@@ -218,6 +226,14 @@ _start:
     add  x21, x21, #1
     b    .Larg
 1:  mov  x0, x22
+    adr  x1, s_chat
+    bl   streq
+    cbz  x0, 1f
+    mov  x0, #1
+    str  x0, [x28, #G_OPT_CHAT]
+    add  x21, x21, #1
+    b    .Larg
+1:  mov  x0, x22
     adr  x1, s_stats
     bl   streq
     cbz  x0, .Lusage
@@ -228,13 +244,20 @@ _start:
 .Largs_done:
     ldr  x0, [x28, #G_OPT_MODEL]
     cbz  x0, .Lusage
+    ldr  x0, [x28, #G_OPT_CHAT]
+    cbnz x0, 1f
     ldr  x0, [x28, #G_OPT_PROMPT]
     cbz  x0, .Lusage
-
+1:
     bl   model_load
     bl   alloc_buffers
     bl   threads_start
-    bl   run_prompt
+    ldr  x0, [x28, #G_OPT_CHAT]
+    cbz  x0, 2f
+    bl   run_chat
+    b    3f
+2:  bl   run_prompt
+3:
     mov  x0, #0
     mov  x8, #SYS_exit_group
     svc  #0
@@ -1124,7 +1147,8 @@ rope_apply:
     b    1b
 9:  ret
 
-// attention(x0 layer, x1 pos): q in QKV, caches filled up to pos; out -> XB
+// attention(x0 layer, x1 pos, x2 first head, x3 end head): q in QKV, caches
+// filled up to pos; out -> XB
 attention:
     stp  x29, x30, [sp, #-112]!
     mov  x29, sp
@@ -1134,6 +1158,8 @@ attention:
     stp  x25, x26, [sp, #64]
     stp  x27, x0, [sp, #80]
     str  d8, [sp, #96]
+    str  x3, [sp, #104]         // head end
+    stp  d9, d10, [sp, #-16]!   // callee-saved halves used below
     mov  x19, x0                // layer
     add  x20, x1, #1            // n = pos + 1
     ldr  x21, [x28, #G_HD]
@@ -1151,11 +1177,12 @@ attention:
     fsqrt s8, s8
     fmov s0, #1.0
     fdiv s8, s0, s8
-    mov  x25, #0                // head
+    mov  x25, x2                // first head
 .Lat_head:
-    ldr  x0, [x28, #G_NH]
-    cmp  x25, x0
+    ldr  x1, [sp, #16 + 104]
+    cmp  x25, x1
     b.hs .Lat_done
+    ldr  x0, [x28, #G_NH]
     ldr  x1, [x28, #G_NKV]
     udiv x2, x0, x1             // group
     udiv x26, x25, x2           // kv head
@@ -1254,6 +1281,7 @@ attention:
 11: add  x25, x25, #1
     b    .Lat_head
 .Lat_done:
+    ldp  d9, d10, [sp], #16
     ldr  d8, [sp, #96]
     ldp  x27, x0, [sp, #80]
     ldp  x25, x26, [sp, #64]
@@ -1305,23 +1333,36 @@ mm_parallel:
     str  x1, [x28, #G_JOB_W]
     str  x4, [x28, #G_JOB_ROWS]
     str  x6, [x28, #G_JOB_COLS]
+    adr  x0, mm_share
+    bl   run_parallel
+9:  ldr  x21, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #48
+    ret
+
+// run_parallel(x0 fn): fn(i) on every thread i (main thread is 0), then wait
+run_parallel:
+    stp  x29, x30, [sp, #-48]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    str  x21, [sp, #32]
+    str  x0, [x28, #G_JOB_FN]
+    ldr  x19, [x28, #G_NTHR]
     add  x20, x28, #G_JOB_DONE
     stlr wzr, [x20]
     add  x0, x28, #G_JOB_GEN
     ldr  w1, [x0]
     add  w1, w1, #1
     stlr w1, [x0]
-    // futex wake all
     mov  x1, #1                 // FUTEX_WAKE
     orr  x1, x1, #128           // PRIVATE
     mov  x2, #MAX_THREADS
     mov  x3, #0
     mov  x8, #SYS_futex
     svc  #0
-    // own share: index 0
     mov  x0, #0
-    bl   mm_share
-    // wait for the others
+    ldr  x9, [x28, #G_JOB_FN]
+    blr  x9
     sub  x21, x19, #1
 2:  ldar w1, [x20]
     cmp  w1, w21
@@ -1331,6 +1372,41 @@ mm_parallel:
 9:  ldr  x21, [sp, #32]
     ldp  x19, x20, [sp, #16]
     ldp  x29, x30, [sp], #48
+    ret
+
+// attn_parallel(x0 layer, x1 pos): attention heads split across the threads
+attn_parallel:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    ldr  x9, [x28, #G_NTHR]
+    cmp  x9, #1
+    b.hi 1f
+    mov  x2, #0
+    ldr  x3, [x28, #G_NH]
+    bl   attention
+    b    9f
+1:  str  x0, [x28, #G_JOB_LAYER]
+    str  x1, [x28, #G_JOB_POS]
+    adr  x0, attn_share
+    bl   run_parallel
+9:  ldp  x29, x30, [sp], #16
+    ret
+
+// attn_share(x0 index): heads [i*H/n, (i+1)*H/n)
+attn_share:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    ldr  x9, [x28, #G_NTHR]
+    ldr  x10, [x28, #G_NH]
+    mul  x2, x0, x10
+    udiv x2, x2, x9
+    add  x3, x0, #1
+    mul  x3, x3, x10
+    udiv x3, x3, x9
+    ldr  x0, [x28, #G_JOB_LAYER]
+    ldr  x1, [x28, #G_JOB_POS]
+    bl   attention
+    ldp  x29, x30, [sp], #16
     ret
 
 // mm_share(x0 index): rows [i*R/n, (i+1)*R/n) of the current job
@@ -1407,7 +1483,8 @@ worker_entry:
     b    1b
 3:  mov  w20, w1
     mov  x0, x19
-    bl   mm_share
+    ldr  x9, [x28, #G_JOB_FN]
+    blr  x9
     add  x0, x28, #G_JOB_DONE
 4:  ldaxr w1, [x0]
     add  w1, w1, #1
@@ -1520,7 +1597,7 @@ forward:
     // attention -> XB
     mov  x0, x19
     mov  x1, x20
-    bl   attention
+    bl   attn_parallel
     // o projection
     ldr  x0, [x28, #G_XQ]
     ldr  x1, [x28, #G_XS]
@@ -1689,6 +1766,283 @@ write_token:
     mov  x0, #1
     b    write_all
 1:  ret
+
+
+
+// read_line -> x0 = length of the next stdin line in G_LINE (NUL-terminated),
+// -1 at end of input. Bytes after the newline stay buffered in G_LBUF.
+read_line:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    ldr  x19, [x28, #G_LBUF]
+    cbnz x19, 1f
+    mov  x0, #8192
+    bl   alloc
+    str  x0, [x28, #G_LBUF]
+    mov  x19, x0
+1:  ldr  x20, [x28, #G_LBUFN]
+    // newline in the buffer?
+    mov  x3, #0
+2:  cmp  x3, x20
+    b.hs 5f
+    ldrb w4, [x19, x3]
+    cmp  w4, #10
+    b.eq 3f
+    add  x3, x3, #1
+    b    2b
+3:  // copy line, drop a trailing \r, shift the rest down
+    ldr  x5, [x28, #G_LINE]
+    mov  x6, #0
+4:  cmp  x6, x3
+    b.hs 6f
+    ldrb w7, [x19, x6]
+    strb w7, [x5, x6]
+    add  x6, x6, #1
+    b    4b
+6:  mov  x0, x3
+    cbz  x0, 7f
+    sub  x7, x0, #1
+    ldrb w8, [x5, x7]
+    cmp  w8, #13
+    csel x0, x7, x0, eq
+7:  strb wzr, [x5, x0]
+    add  x3, x3, #1             // skip the newline
+    sub  x20, x20, x3
+    mov  x6, #0
+8:  cmp  x6, x20
+    b.hs 9f
+    ldrb w7, [x19, x3]
+    strb w7, [x19, x6]
+    add  x3, x3, #1
+    add  x6, x6, #1
+    b    8b
+9:  str  x20, [x28, #G_LBUFN]
+    b    20f
+5:  // need more input (a line longer than the buffer is cut)
+    mov  x0, #8000
+    cmp  x20, x0
+    b.lo 10f
+    mov  w4, #10
+    strb w4, [x19, x20]
+    add  x20, x20, #1
+    str  x20, [x28, #G_LBUFN]
+    b    1b
+10: mov  x0, #0
+    add  x1, x19, x20
+    mov  x2, #8000
+    sub  x2, x2, x20
+    mov  x8, #SYS_read
+    svc  #0
+    cmp  x0, #0
+    b.le 11f
+    add  x20, x20, x0
+    str  x20, [x28, #G_LBUFN]
+    b    1b
+11: cbz  x20, 12f               // EOF: a last line without newline
+    mov  w4, #10
+    strb w4, [x19, x20]
+    add  x20, x20, #1
+    str  x20, [x28, #G_LBUFN]
+    b    1b
+12: mov  x0, #-1
+20: ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+// ================================================================ chat mode
+// --chat: the model stays loaded and keeps its KV cache. The system prompt
+// (-s) is prefilled once. Each stdin line is one user turn; the answer goes
+// to stdout followed by a 0x1e byte (end of turn), stats go to stderr. When
+// the context is full, the history is dropped but the system prefix is kept.
+
+// tok_push(w0 token): G_TOKS[x20++] (x19 = G_TOKS base, kept by the caller)
+.macro TOKPUSH imm
+    movz w0, #((\imm) & 0xffff)
+    movk w0, #((\imm) >> 16), lsl #16
+    str  w0, [x19, x20, lsl #2]
+    add  x20, x20, #1
+.endm
+
+// prefill_toks(x0 count, x1 want logits of the last): G_TOKS at positions
+// G_POS.. (x21 holds the position across calls in run_chat)
+run_chat:
+    stp  x29, x30, [sp, #-96]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    stp  x23, x24, [sp, #48]
+    stp  x25, x26, [sp, #64]
+    str  x27, [sp, #80]
+    ldr  x19, [x28, #G_TOKS]
+    mov  x21, #0                // position
+    mov  x0, #4096
+    bl   alloc
+    str  x0, [x28, #G_LINE]
+    // system prefix
+    mov  x20, #0
+    ldr  x0, [x28, #G_OPT_SYS]
+    cbz  x0, 2f
+    TOKPUSH TOK_IM_START
+    adr  x0, s_system
+    mov  x1, #6
+    add  x2, x19, x20, lsl #2
+    bl   bpe
+    add  x20, x20, x0
+    TOKPUSH TOK_NL
+    ldr  x0, [x28, #G_OPT_SYS]
+    bl   strlen
+    cmp  x0, #(MAX_PROMPT / 2)
+    b.hs .Lrc_long
+    mov  x1, x0
+    ldr  x0, [x28, #G_OPT_SYS]
+    add  x2, x19, x20, lsl #2
+    bl   bpe
+    add  x20, x20, x0
+    TOKPUSH TOK_IM_END
+    TOKPUSH TOK_NL
+    ldr  x0, [x28, #G_CTX]
+    sub  x0, x0, #64
+    cmp  x20, x0
+    b.hs .Lrc_long
+    mov  x22, #0
+1:  cmp  x22, x20
+    b.hs 2f
+    ldr  w0, [x19, x22, lsl #2]
+    mov  x1, x21
+    mov  x2, #0
+    bl   forward
+    add  x21, x21, #1
+    add  x22, x22, #1
+    b    1b
+2:  str  x21, [x28, #G_SYSLEN]
+.Lrc_turn:
+    bl   read_line
+    cmp  x0, #0
+    b.lt .Lrc_exit
+    ldr  x1, [x28, #G_LINE]
+    mov  x3, x0
+    mov  x23, x3                // line length
+    cbz  x23, .Lrc_end_turn
+    // user turn tokens
+    mov  x20, #0
+    TOKPUSH TOK_IM_START
+    TOKPUSH TOK_USER
+    TOKPUSH TOK_NL
+    cmp  x23, #(MAX_PROMPT - 64)
+    b.hs .Lrc_skip
+    ldr  x0, [x28, #G_LINE]
+    mov  x1, x23
+    add  x2, x19, x20, lsl #2
+    bl   bpe
+    add  x20, x20, x0
+    TOKPUSH TOK_IM_END
+    TOKPUSH TOK_NL
+    TOKPUSH TOK_IM_START
+    TOKPUSH TOK_ASSISTANT
+    TOKPUSH TOK_NL
+    ldr  x0, [x28, #G_OPT_THINK]
+    cbnz x0, 5f
+    TOKPUSH TOK_THINK_START
+    TOKPUSH TOK_NL2
+    TOKPUSH TOK_THINK_END
+    TOKPUSH TOK_NL2
+5:  str  x20, [x28, #G_NPROMPT]
+    // room for the turn + answer + closing tokens? else drop the history
+    ldr  x24, [x28, #G_CTX]
+    ldr  x0, [x28, #G_OPT_N]
+    add  x1, x21, x20
+    add  x1, x1, x0
+    add  x1, x1, #4
+    cmp  x1, x24
+    b.ls 6f
+    ldr  x21, [x28, #G_SYSLEN]
+    add  x1, x21, x20
+    add  x1, x1, x0
+    add  x1, x1, #4
+    cmp  x1, x24
+    b.hi .Lrc_skip              // a single turn larger than the context
+6:  bl   now_ns
+    str  x0, [x28, #G_T_PREFILL0]
+    mov  x22, #0
+7:  cmp  x22, x20
+    b.hs 8f
+    ldr  w0, [x19, x22, lsl #2]
+    mov  x1, x21
+    sub  x2, x20, #1
+    cmp  x22, x2
+    cset x2, eq
+    bl   forward
+    add  x21, x21, #1
+    add  x22, x22, #1
+    b    7b
+8:  bl   now_ns
+    str  x0, [x28, #G_T_PREFILL1]
+    // generate
+    mov  x22, #0                // generated
+    ldr  x23, [x28, #G_OPT_N]
+10: cmp  x22, x23
+    b.hs 12f
+    ldr  x0, [x28, #G_LOGITS]
+    ldr  x1, [x28, #G_VOCAB]
+    bl   argmax
+    mov  x25, x0
+    ldr  w1, [x28, #G_EOS1]
+    cmp  w25, w1
+    b.eq 12f
+    ldr  w1, [x28, #G_EOS2]
+    cmp  w25, w1
+    b.eq 12f
+    mov  x0, x25
+    bl   write_token
+    add  x22, x22, #1
+    mov  x0, x25
+    mov  x1, x21
+    mov  x2, #1
+    bl   forward
+    add  x21, x21, #1
+    b    10b
+12: bl   now_ns
+    str  x0, [x28, #G_T_DEC1]
+    str  x22, [x28, #G_NGEN]
+    // close the assistant turn in the cache: <|im_end|> \n
+    mov  w0, #(TOK_IM_END & 0xffff)
+    movk w0, #(TOK_IM_END >> 16), lsl #16
+    mov  x1, x21
+    mov  x2, #0
+    bl   forward
+    add  x21, x21, #1
+    mov  w0, #TOK_NL
+    mov  x1, x21
+    mov  x2, #0
+    bl   forward
+    add  x21, x21, #1
+    mov  x0, #1
+    adr  x1, s_nl
+    bl   write_str
+    bl   print_stats
+    b    .Lrc_end_turn
+.Lrc_skip:
+    mov  x0, #1
+    adr  x1, msg_turn_long
+    bl   write_str
+.Lrc_end_turn:
+    mov  x0, #1
+    adr  x1, s_eot
+    mov  x2, #1
+    bl   write_all
+    b    .Lrc_turn
+.Lrc_exit:
+    ldr  x27, [sp, #80]
+    ldp  x25, x26, [sp, #64]
+    ldp  x23, x24, [sp, #48]
+    ldp  x21, x22, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #96
+    ret
+.Lrc_long:
+    adr  x0, msg_long
+    b    die
 
 // ================================================================ driver
 run_prompt:
@@ -1923,6 +2277,9 @@ s_t:     .asciz "-t"
 s_c:     .asciz "-c"
 s_think: .asciz "--think"
 s_stats: .asciz "--stats"
+s_chat:  .asciz "--chat"
+s_eot:   .byte 0x1e
+msg_turn_long: .asciz "[turn too long for the context]\n"
 s_dot:   .asciz "."
 s_zero:  .asciz "0"
 s_nl:    .asciz "\n"
@@ -1933,7 +2290,7 @@ s_toks:  .asciz " tok/s\n"
 s_toks_thr: .asciz " tok/s (threads="
 s_close: .asciz ")\n"
 msg_usage:
-    .ascii "usage: llm-a64 -m model.asmbin -p prompt [-s system] [-n tokens] [-t threads] [-c ctx] [--think]\n"
+    .ascii "usage: llm-a64 -m model.asmbin (-p prompt | --chat) [-s system] [-n tokens] [-t threads] [-c ctx] [--think]\n"
     .asciz "Qwen3 .asmbin v2 (Q8_0, FP16 scales), greedy decoding\n"
 msg_oom:   .asciz "error: out of memory\n"
 msg_open:  .asciz "error: cannot open model file\n"

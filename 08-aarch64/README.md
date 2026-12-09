@@ -53,7 +53,7 @@ of the phone's own boot or recovery partition:
 fastboot boot llm-lithium.img           # from RAM, nothing is flashed
 ```
 
-**New phone?** [`BRINGUP.md`](BRINGUP.md) is the bring-up prompt: hand it to a
+**New phone?** [`PORTING_AGENT_PROMPT.md`](PORTING_AGENT_PROMPT.md) is the porting prompt for a laptop-side agent: hand it to a
 coding agent with the phone attached, and it walks through identification,
 kernel dump, profile, boot, the `/hw` report and the usual fixes.
 
@@ -85,9 +85,12 @@ adb shell /data/local/tmp/llm-a64 -m /data/local/tmp/qwen3-0.6b-q8_0.asmbin \
     -p "What is 17 * 23?" -n 64 -t 4
 ```
 
-Options: `-m model`, `-p prompt`, `-n max_new_tokens` (64), `-t threads` (1..8),
+Options: `-m model`, `-p prompt` or `--chat`, `-s system`, `-n max_new_tokens` (64), `-t threads` (1..8),
 `-c context` (2048, capped by the model), `--think` (Qwen3 reasoning on).
-Decoding is greedy. The prompt goes through byte-level BPE without the
+`--chat` keeps the model loaded: one stdin line per user turn, the answer on
+stdout ended by a `0x1e` byte; the KV cache and the prefilled system prompt
+survive between turns (when the context fills up, the history is dropped and the
+system prefix kept). Decoding is greedy. The prompt goes through byte-level BPE without the
 `--pretok` splitting of the x86 engine, matching `asm-llm` without `--pretok`.
 
 ## How it works
@@ -95,7 +98,7 @@ Decoding is greedy. The prompt goes through byte-level BPE without the
 | Part | Implementation |
 |---|---|
 | Matmul | Activations quantized to Q8_0 per 32-value block (`fcvtns`, round to nearest even); int8 x int8 products with `smull`/`smlal2`, pairwise widening `saddlp`/`sadalp`, 4 blocks per step; FP16 block scales via `fcvtl` |
-| Threads | `clone` threads, futex wake plus a short spin; rows split evenly, the main thread takes share 0 |
+| Threads | `clone` threads, futex wake plus a short spin; matrix rows and attention heads split evenly, the main thread takes share 0 |
 | Attention | Grouped-query attention over an FP32 KV cache, NEON dot products, softmax with a vector `exp` (Cody-Waite reduction, degree-6 polynomial) |
 | RoPE | NeoX halves; inverse frequencies by repeated square roots of `theta` in double, `sin`/`cos` by Taylor series after reduction to `[-pi, pi]` |
 | Norms | RMSNorm before attention and FFN, per-head QK RMSNorm (Qwen3) |
@@ -107,6 +110,7 @@ Decoding is greedy. The prompt goes through byte-level BPE without the
 1. **Done:** native engine, threads, parity with x86-64.
 2. **Done:** Zero-Android `boot.img` with framebuffer console and USB chat.
 3. **Done:** generic hardware detection, touchscreen and on-screen keyboard, bring-up prompt.
-4. **Next:** CPU governor (decode drops from 17.8 to 10 tok/s without one), multi-turn chat
-   with a kept KV cache, DRM/KMS displays for newer phones.
-5. **Later:** bare metal on Snapdragon, without a Linux kernel.
+4. **Done:** chat mode with a kept KV cache, attention on all cores, `performance` governor.
+5. **Next:** on-device initialization prompt (the phone's own model explores its hardware
+   through tools), batched prefill, DRM/KMS displays for newer phones.
+6. **Later:** bare metal on Snapdragon, without a Linux kernel.

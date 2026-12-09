@@ -104,6 +104,8 @@
 .equ S_NCPU,     264
 .equ S_MEMMB,    272
 .equ S_TOUCHEV,  280            // event number of the touchscreen
+.equ S_LLMPID,   472
+.equ S_PIPE2,    480
 .equ S_KEYFDS,   288            // NKEYFD x 8
 .equ S_VAR,      512            // fb_var_screeninfo (160)
 .equ S_FIX,      704            // fb_fix_screeninfo (80)
@@ -167,6 +169,7 @@ _start:
     bl   layout
     bl   input_setup
     bl   probe_system
+    bl   cpu_setup
     bl   kb_draw
     bl   in_draw
     mov  w0, #C_WHITE & 0xffff
@@ -178,6 +181,7 @@ _start:
     bl   mount_userdata
     ldr  x0, [x28, #S_DATAOK]
     cbz  x0, .Lmain_loop
+    bl   llm_start
     bl   load_prompt
     bl   run_llm
 .Lmain_loop:
@@ -193,6 +197,12 @@ _start:
     bl   streq
     cbnz x0, do_reboot
     SADDR x0, S_PROMPT
+    adr  x1, cmd_cpu
+    bl   streq
+    cbz  x0, 3f
+    bl   cpu_report
+    b    .Lmain_loop
+3:  SADDR x0, S_PROMPT
     adr  x1, cmd_hw
     bl   streq
     cbz  x0, 1f
@@ -2036,6 +2046,146 @@ hw_report:
     ldp  x29, x30, [sp], #16
     ret
 
+
+// ================================================================ CPU
+// cpu_path(x0 cpu number, x1 suffix) -> S_PATH = /sys/devices/system/cpu/cpu<N><suffix>
+cpu_path:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x1, [sp, #16]
+    mov  x1, x0
+    SADDR x0, S_NUM
+    bl   utoa
+    SADDR x0, S_PATH
+    adr  x1, d_cpu
+    SADDR x2, S_NUM
+    ldr  x3, [sp, #16]
+    bl   path3
+    ldp  x29, x30, [sp], #32
+    ret
+
+// cpu_setup: every possible core online, cpufreq governor "performance"
+// (without Android nobody manages the cores; the boot default may idle them)
+cpu_setup:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x19, [sp, #16]
+    mov  x19, #1                // cpu0 cannot go offline
+1:  ldr  x0, [x28, #S_NCPU]
+    cmp  x19, x0
+    b.hs 2f
+    mov  x0, x19
+    adr  x1, s_online
+    bl   cpu_path
+    SADDR x0, S_PATH
+    adr  x1, s_1
+    bl   write_file
+    add  x19, x19, #1
+    b    1b
+2:  mov  x19, #0
+3:  ldr  x0, [x28, #S_NCPU]
+    cmp  x19, x0
+    b.hs 9f
+    mov  x0, x19
+    adr  x1, s_governor
+    bl   cpu_path
+    SADDR x0, S_PATH
+    adr  x1, s_performance
+    bl   write_file
+    add  x19, x19, #1
+    b    3b
+9:  ldr  x19, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+// cpu_print(x0 cpu, x1 suffix, x2 label): "<label><file content>"
+cpu_print:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x2, [sp, #16]
+    bl   cpu_path
+    ldr  x0, [sp, #16]
+    bl   con_puts
+    SADDR x0, S_PATH
+    SADDR x1, S_NUM
+    mov  x2, #48
+    bl   read_file
+    cmp  x0, #0
+    b.gt 1f
+    adr  x1, s_dash
+    SADDR x0, S_NUM
+    bl   strcpy
+1:  SADDR x0, S_NUM
+    bl   trim_nl
+    SADDR x0, S_NUM
+    bl   con_puts
+    ldp  x29, x30, [sp], #32
+    ret
+
+// cpu_report: per core online / governor / current and max kHz, then temperatures
+cpu_report:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x19, [sp, #16]
+    mov  x19, #0
+1:  ldr  x0, [x28, #S_NCPU]
+    cmp  x19, x0
+    b.hs 2f
+    adr  x0, cr_cpu
+    bl   con_puts
+    mov  x1, x19
+    bl   con_int
+    mov  x0, x19
+    adr  x1, s_online
+    adr  x2, cr_on
+    bl   cpu_print
+    mov  x0, x19
+    adr  x1, s_governor
+    adr  x2, cr_gov
+    bl   cpu_print
+    mov  x0, x19
+    adr  x1, s_curfreq
+    adr  x2, cr_cur
+    bl   cpu_print
+    mov  x0, x19
+    adr  x1, s_maxfreq
+    adr  x2, cr_max
+    bl   cpu_print
+    add  x19, x19, #1
+    b    1b
+2:  adr  x0, cr_temp
+    bl   con_puts
+    mov  x19, #0
+3:  cmp  x19, #24
+    b.hs 9f
+    SADDR x0, S_NUM
+    mov  x1, x19
+    bl   utoa
+    SADDR x0, S_PATH
+    adr  x1, d_tz
+    SADDR x2, S_NUM
+    adr  x3, s_tz_temp
+    bl   path3
+    SADDR x0, S_PATH
+    SADDR x1, S_PATH2
+    mov  x2, #32
+    bl   read_file
+    cmp  x0, #0
+    b.le 4f
+    SADDR x0, S_PATH2
+    bl   trim_nl
+    SADDR x0, S_PATH2
+    bl   con_puts
+    adr  x0, s_space
+    bl   con_puts
+4:  add  x19, x19, #1
+    b    3b
+9:  adr  x0, s_nl2
+    bl   con_puts
+    ldr  x19, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
 // ================================================================ model run
 load_prompt:
     stp  x29, x30, [sp, #-16]!
@@ -2054,22 +2204,17 @@ load_prompt:
 9:  ldp  x29, x30, [sp], #16
     ret
 
-// run_llm: show S_PROMPT, run /llm-a64 on it, stream its output
-run_llm:
+// llm_start: fork /llm-a64 --chat with pipes: S_PIPE (init -> model stdin),
+// S_PIPE2 (model stdout/stderr -> init). The model loads once and keeps its KV cache.
+llm_start:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
-    mov  w0, #C_YELLOW & 0xffff
-    movk w0, #C_YELLOW >> 16, lsl #16
-    str  w0, [x28, #S_FG]
-    adr  x0, s_prompt_mark
-    bl   con_puts
-    SADDR x0, S_PROMPT
-    bl   con_puts
-    adr  x0, s_nl2
-    bl   con_puts
-    bl   set_white
-    bl   fb_flush
     SADDR x0, S_PIPE
+    mov  x1, #0
+    mov  x8, #SYS_pipe2
+    svc  #0
+    cbnz x0, 9f
+    SADDR x0, S_PIPE2
     mov  x1, #0
     mov  x8, #SYS_pipe2
     svc  #0
@@ -2082,23 +2227,83 @@ run_llm:
     mov  x8, #SYS_clone
     svc  #0
     cbz  x0, child
-    ldr  w0, [x28, #S_PIPE + 4]
+    str  x0, [x28, #S_LLMPID]
+    ldr  w0, [x28, #S_PIPE]     // model's ends
     mov  x8, #SYS_close
     svc  #0
-2:  ldr  w0, [x28, #S_PIPE]
+    ldr  w0, [x28, #S_PIPE2 + 4]
+    mov  x8, #SYS_close
+    svc  #0
+9:  ldp  x29, x30, [sp], #16
+    ret
+
+// run_llm: show S_PROMPT, send it to the model, stream the answer until 0x1e
+run_llm:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x19, [sp, #16]
+    ldr  x0, [x28, #S_LLMPID]
+    cbnz x0, 1f
+    bl   llm_start
+1:  mov  w0, #C_YELLOW & 0xffff
+    movk w0, #C_YELLOW >> 16, lsl #16
+    str  w0, [x28, #S_FG]
+    adr  x0, s_prompt_mark
+    bl   con_puts
+    SADDR x0, S_PROMPT
+    bl   con_puts
+    adr  x0, s_nl2
+    bl   con_puts
+    bl   set_white
+    bl   fb_flush
+    // prompt + newline to the model
+    SADDR x0, S_PROMPT
+    bl   strlen
+    SADDR x1, S_PROMPT
+    mov  w2, #10
+    strb w2, [x1, x0]
+    add  x2, x0, #1
+    ldr  w0, [x28, #S_PIPE + 4]
+    mov  x8, #SYS_write
+    svc  #0
+    SADDR x0, S_PROMPT
+    bl   strlen
+    SADDR x1, S_PROMPT
+    strb wzr, [x1, x0]
+2:  ldr  w0, [x28, #S_PIPE2]
     SADDR x1, S_BUF
     mov  x2, #1024
     mov  x8, #SYS_read
     svc  #0
     cmp  x0, #0
-    b.le 3f
-    mov  x1, x0
-    SADDR x0, S_BUF
+    b.le 5f
+    mov  x19, x0
+    // end-of-turn marker?
+    SADDR x1, S_BUF
+    mov  x2, #0
+3:  cmp  x2, x19
+    b.hs 4f
+    ldrb w3, [x1, x2]
+    cmp  w3, #0x1e
+    b.eq 6f
+    add  x2, x2, #1
+    b    3b
+4:  SADDR x0, S_BUF
+    mov  x1, x19
     bl   con_write
     bl   fb_flush
     bl   keys_check
     b    2b
-3:  ldr  w0, [x28, #S_PIPE]
+6:  SADDR x0, S_BUF             // write what came before the marker, done
+    mov  x1, x2
+    bl   con_write
+    bl   fb_flush
+    b    9f
+5:  // the model exited: report, restart it with the next question
+    ldr  w0, [x28, #S_PIPE + 4]
+    mov  x8, #SYS_close
+    svc  #0
+    ldr  w0, [x28, #S_PIPE2]
     mov  x8, #SYS_close
     svc  #0
     mov  x0, #-1
@@ -2107,29 +2312,38 @@ run_llm:
     mov  x3, #0
     mov  x8, #SYS_wait4
     svc  #0
-    ldr  w0, [x28, #S_WSTATUS]
-    cbz  w0, 9f
+    str  xzr, [x28, #S_LLMPID]
     adr  x0, msg_status
     bl   con_puts
     ldr  w1, [x28, #S_WSTATUS]
     bl   con_int
-9:  ldp  x29, x30, [sp], #16
+9:  ldr  x19, [sp, #16]
+    ldp  x29, x30, [sp], #32
     ret
 
 child:
-    ldr  w0, [x28, #S_PIPE + 4]
+    ldr  w0, [x28, #S_PIPE]     // stdin <- init
+    mov  x1, #0
+    mov  x2, #0
+    mov  x8, #SYS_dup3
+    svc  #0
+    ldr  w0, [x28, #S_PIPE2 + 4]
     mov  x1, #1
     mov  x2, #0
     mov  x8, #SYS_dup3
     svc  #0
-    ldr  w0, [x28, #S_PIPE + 4]
+    ldr  w0, [x28, #S_PIPE2 + 4]
     mov  x1, #2
     mov  x2, #0
     mov  x8, #SYS_dup3
     svc  #0
+    ldr  w0, [x28, #S_PIPE + 4] // init's ends
+    mov  x8, #SYS_close
+    svc  #0
+    ldr  w0, [x28, #S_PIPE2]
+    mov  x8, #SYS_close
+    svc  #0
     // threads = number of CPUs (max 8)
-    adrp x1, argv
-    add  x1, x1, :lo12:argv
     ldr  x2, [x28, #S_NCPU]
     cmp  x2, #8
     mov  x3, #8
@@ -2138,10 +2352,10 @@ child:
     adrp x3, t_val
     add  x3, x3, :lo12:t_val
     strb w2, [x3]
-    SADDR x9, S_PROMPT
-    str  x9, [x1, #32]          // argv[4] = prompt
+    adrp x1, argv
+    add  x1, x1, :lo12:argv
     SADDR x9, S_SYS
-    str  x9, [x1, #48]          // argv[6] = system prompt
+    str  x9, [x1, #40]          // argv[5] = system prompt
     adr  x0, s_llm
     adrp x2, envp
     add  x2, x2, :lo12:envp
@@ -2173,6 +2387,7 @@ s_llm:   .asciz "/llm-a64"
 s_m:     .asciz "-m"
 s_p:     .asciz "-p"
 s_s:     .asciz "-s"
+s_chat:  .asciz "--chat"
 s_n:     .asciz "-n"
 s_n_val: .asciz "400"
 s_t:     .asciz "-t"
@@ -2250,6 +2465,23 @@ dev_ttygs0: .asciz "/dev/ttyGS0"
 cmd_fastboot: .asciz "/fastboot"
 cmd_reboot:   .asciz "/reboot"
 cmd_hw:       .asciz "/hw"
+cmd_cpu:      .asciz "/cpu"
+d_cpu:        .asciz "/sys/devices/system/cpu/cpu"
+s_online:     .asciz "/online"
+s_governor:   .asciz "/cpufreq/scaling_governor"
+s_curfreq:    .asciz "/cpufreq/scaling_cur_freq"
+s_maxfreq:    .asciz "/cpufreq/cpuinfo_max_freq"
+s_performance: .asciz "performance"
+d_tz:         .asciz "/sys/class/thermal/thermal_zone"
+s_tz_temp:    .asciz "/temp"
+s_dash:       .asciz "-"
+s_space:      .asciz " "
+cr_cpu:  .asciz "\n[cpu] "
+cr_on:   .asciz "online="
+cr_gov:  .asciz " gov="
+cr_cur:  .asciz " cur="
+cr_max:  .asciz " max="
+cr_temp: .asciz "\n[temp] "
 s_bootloader: .asciz "bootloader"
 s_prompt_mark: .asciz "> "
 s_nl2:   .asciz "\n\n"
@@ -2287,8 +2519,8 @@ font:
 
     .data
     .align 3
-argv:   // writable: [4] prompt and [6] system prompt are set at run time
-    .quad s_llm, s_m, f_model, s_p, 0, s_s, 0, s_n, s_n_val, s_t, t_val, s_c, s_c_val, 0
+argv:   // writable: [5] system prompt is set at run time
+    .quad s_llm, s_m, f_model, s_chat, s_s, 0, s_n, s_n_val, s_t, t_val, s_c, s_c_val, 0
 envp: .quad 0
 t_val: .asciz "4"
 
