@@ -1277,6 +1277,8 @@ attention:
     udiv x2, x0, x1             // group
     udiv x26, x25, x2           // kv head
     mul  x26, x26, x21
+    ldr  x10, [x28, #G_CTX]     // head-major cache: [layer][kv head][pos][hd]
+    mul  x26, x26, x10
     lsl  x26, x26, #2           // kv head byte offset
     ldr  x3, [x28, #G_QKV]
     mul  x4, x25, x21
@@ -1287,7 +1289,7 @@ attention:
     // scores
     mov  x7, #0
     add  x8, x23, x26
-    lsl  x9, x22, #2            // row stride bytes
+    lsl  x9, x21, #2            // row stride bytes
     movz w10, #0xf149           // -1e30 initial max
     movk w10, #0xff7f, lsl #16  // approx -FLT_MAX
     fmov s9, w10
@@ -1349,7 +1351,7 @@ attention:
     b.ne 7b
     mov  x7, #0
     add  x8, x24, x26
-    lsl  x9, x22, #2            // row stride (w9 was clobbered by constants)
+    lsl  x9, x21, #2            // row stride (w9 was clobbered by constants)
 8:  cmp  x7, x20
     b.hs 11f
     ldr  s0, [x27, x7, lsl #2]
@@ -1395,6 +1397,8 @@ attn_pair:
     udiv x2, x0, x1
     udiv x26, x25, x2           // kv head
     mul  x26, x26, x21
+    ldr  x10, [x28, #G_CTX]     // head-major cache: [layer][kv head][pos][hd]
+    mul  x26, x26, x10
     lsl  x26, x26, #2
     ldr  x3, [x28, #G_QKV]
     mul  x4, x25, x21
@@ -1406,7 +1410,7 @@ attn_pair:
     add  x14, x27, x6           // scores B
     mov  x7, #0
     add  x8, x23, x26
-    lsl  x9, x22, #2
+    lsl  x9, x21, #2
     movz w10, #0xf149
     movk w10, #0xff7f, lsl #16
     fmov s9, w10                // max A
@@ -1481,7 +1485,7 @@ attn_pair:
     add  x10, x10, x4, lsl #2   // out A
     add  x15, x10, x21, lsl #2  // out B
     add  x8, x24, x26           // V row of this kv head, t = 0
-    lsl  x9, x22, #2            // row stride
+    lsl  x9, x21, #2            // row stride
     mov  x12, #0                // dimension offset (floats)
 6:  cmp  x12, x21
     b.hs 9f
@@ -1832,25 +1836,36 @@ attn_block:
     mov  x0, x25
     ldr  x1, [x28, #G_NKV]
     bl   rope_apply
-    // store k, v at pos
+    // store k, v at pos; head-major cache [layer][kv head][pos][hd]
     ldr  x2, [x28, #G_KVDIM]
     ldr  x3, [x28, #G_CTX]
     mul  x4, x19, x3
-    add  x4, x4, x20
     mul  x4, x4, x2
-    lsl  x4, x4, #2             // byte offset in cache
+    lsl  x4, x4, #2             // layer base
+    ldr  x10, [x28, #G_HD]
+    mul  x11, x20, x10
+    add  x4, x4, x11, lsl #2    // + pos * hd
+    mul  x11, x3, x10
+    lsl  x11, x11, #2           // bytes per kv head region (ctx * hd * 4)
     ldr  x5, [x28, #G_KC]
     add  x5, x5, x4
     ldr  x6, [x28, #G_VC]
     add  x6, x6, x4
     add  x7, x25, x2, lsl #2    // v source
-    mov  x8, x2
+    ldr  x12, [x28, #G_NKV]
+4:  mov  x13, x5
+    mov  x14, x6
+    mov  x8, x10
 3:  ld1  {v0.4s}, [x25], #16
-    st1  {v0.4s}, [x5], #16
+    st1  {v0.4s}, [x13], #16
     ld1  {v1.4s}, [x7], #16
-    st1  {v1.4s}, [x6], #16
+    st1  {v1.4s}, [x14], #16
     subs x8, x8, #4
     b.ne 3b
+    add  x5, x5, x11
+    add  x6, x6, x11
+    subs x12, x12, #1
+    b.ne 4b
     // attention -> XB
     ldr  x0, [sp, #72]
     cbz  x0, 8f
@@ -1970,7 +1985,7 @@ attnb_heads:
     add  x23, x23, x5
     ldr  x24, [x28, #G_VC]
     add  x24, x24, x5
-    lsl  x22, x22, #2           // row stride bytes
+    lsl  x22, x21, #2           // row stride bytes (head-major: one head's row)
     ldr  x0, [x28, #G_QDIM]
     ldr  x1, [x28, #G_KVDIM]
     add  x0, x0, x1, lsl #1
@@ -1995,6 +2010,8 @@ attnb_heads:
     udiv x2, x0, x1
     udiv x26, x25, x2
     mul  x26, x26, x21
+    ldr  x10, [x28, #G_CTX]     // head-major cache: [layer][kv head][pos][hd]
+    mul  x26, x26, x10
     lsl  x26, x26, #2           // kv head byte offset
     // maxima = -FLT_MAX
     movz w10, #0xf149
