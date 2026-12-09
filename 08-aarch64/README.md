@@ -119,6 +119,7 @@ system prefix kept). Decoding is greedy. The prompt goes through byte-level BPE 
 |---|---|
 | Matmul | Activations quantized to Q8_0 per 32-value block (`fcvtns`, round to nearest even); int8 x int8 products with `smull`/`smlal2`, pairwise widening `saddlp`/`sadalp`, 4 blocks per step; FP16 block scales via `fcvtl` |
 | Prefill | Prompt tokens in batches of 8: one pass over each weight matrix serves 8 tokens (`mm_batch`); per token the arithmetic is identical, so the output stays byte-identical |
+| Attention | GQA head pairs share one pass over the cache; head-major FP32 KV cache `[layer][kv head][pos][hd]`; value sums kept in registers; in batched prefill every K/V row is read once for the whole batch. All lossless |
 | Threads | `clone` threads, futex wake plus a short spin; matrix rows and attention heads split evenly, the main thread takes share 0 |
 | Attention | Grouped-query attention over an FP32 KV cache, NEON dot products, softmax with a vector `exp` (Cody-Waite reduction, degree-6 polynomial) |
 | RoPE | NeoX halves; inverse frequencies by repeated square roots of `theta` in double, `sin`/`cos` by Taylor series after reduction to `[-pi, pi]` |
@@ -132,7 +133,9 @@ system prefix kept). Decoding is greedy. The prompt goes through byte-level BPE 
 2. **Done:** Zero-Android `boot.img` with framebuffer console and USB chat.
 3. **Done:** generic hardware detection, touchscreen and on-screen keyboard, bring-up prompt.
 4. **Done:** chat mode with a kept KV cache, attention on all cores, `performance` governor,
-   batched prefill (about 2x: 38 instead of 17-22 tok/s on the Mi MIX). All lossless.
+   batched prefill, GQA pair attention, head-major KV cache. All lossless (byte-identical).
+   Agent's first tool round (739 tokens of tool results): prefill 6.5 -> 15.1 tok/s;
+   911-token prompt: prefill ~25 tok/s, decode 9-10 tok/s (Mi MIX, back cover off, on a cold pack).
 5. **Next:** on-device initialization prompt (the phone's own model explores its hardware
    through tools), DRM/KMS displays for newer phones.
 6. **Later:** bare metal on Snapdragon, without a Linux kernel.
