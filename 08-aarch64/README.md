@@ -23,45 +23,54 @@ Android 7 recovery kernel 3.18. `Qwen3-0.6B` Q8_0, prompt `What is 17 * 23?`:
 Output is identical for every thread count: each matrix row is computed by
 exactly one thread in a fixed order.
 
-## Zero-Android boot image (Mi MIX)
+## Zero-Android boot image (any phone, tested on the Mi MIX)
 
-[`init.S`](init.S) is PID 1 on the phone's own Linux 3.18 kernel, with no
-Android userspace at all. [`mkbootimg-lithium.sh`](mkbootimg-lithium.sh) packs
-it with `llm-a64` and the kernel from a dump of the phone's recovery partition
-into a 13 MB `boot.img`, started from RAM without flashing:
+[`init.S`](init.S) is PID 1 on the phone's own Linux kernel, with no Android
+userspace at all. It hard-codes nothing about the device; at boot it finds:
+
+| Part | How it is found |
+|---|---|
+| display | `/sys/class/graphics/fb0` (fbdev), mode and stride from the driver |
+| touchscreen | the input device with `ABS_MT_POSITION_X/Y`; ranges via `EVIOCGABS` |
+| keys | every other input device; `KEY_POWER` reboots |
+| userdata | the block device whose `uevent` has `PARTNAME=userdata`, mounted read-only (`ext4 ro,noload`) |
+| backlight | `/sys/class/leds/lcd-backlight` or the first `/sys/class/backlight/*` |
+| USB console | `android_usb` (older kernels) or configfs, one CDC-ACM port: `/dev/ttyACM0` on the host |
+| CPU, RAM, SoC, model | `/sys/devices/system/cpu/possible`, `/proc/meminfo`, `/proc/cpuinfo`, device tree |
+
+The screen shows a console, an input line and a 5-row on-screen keyboard.
+Questions come from the touchscreen or, one per line, from USB. The detected
+hardware becomes the model's system prompt (`llm-a64 -s`). USB commands:
+`/hw` (hardware report), `/fastboot`, `/reboot`.
+
+What cannot be detected lives in a small profile, [`devices/<codename>.conf`](devices/):
+unusable rows at the screen edges and kernel arguments to drop.
+[`mkbootimg.sh`](mkbootimg.sh) takes kernel, offsets and command line from a dump
+of the phone's own boot or recovery partition:
 
 ```sh
-adb shell dd if=/dev/block/bootdevice/by-name/recovery of=/data/local/tmp/recovery.img
-adb pull /data/local/tmp/recovery.img
-./mkbootimg-lithium.sh recovery.img          # -> llm-lithium.img
-adb reboot bootloader
-fastboot boot llm-lithium.img
+./mkbootimg.sh lithium recovery.img     # -> llm-lithium.img
+fastboot boot llm-lithium.img           # from RAM, nothing is flashed
 ```
 
-What `/init` does (4 KB of assembly):
+**New phone?** [`BRINGUP.md`](BRINGUP.md) is the bring-up prompt: hand it to a
+coding agent with the phone attached, and it walks through identification,
+kernel dump, profile, boot, the `/hw` report and the usual fixes.
 
-- mounts `/proc`, `/sys`; creates device nodes from sysfs (the kernel has no devtmpfs)
-- switches the Android USB gadget to one CDC-ACM port: the laptop gets `/dev/ttyACM0`
-- draws a text console on `/dev/fb0` (8x8 font, 3x; `FBIOPAN_DISPLAY`, opaque
-  pixels because the MDSS overlay honours alpha), mirrored to USB
-- mounts userdata read-only (`ext4 ro,noload`, no journal replay) and runs
-  `llm-a64` on `/data/local/tmp/llmasm/qwen3-0.6b-q8_0.asmbin`
-- then answers one question per line from USB; `/fastboot` and `/reboot`
-  restart the phone, any volume or power key reboots it
-
-Measured on the Mi MIX with nothing else running: **17.8 tok/s decode**
-(4 threads), 26 tok/s prefill, versus 14.1 tok/s under the TWRP recovery.
+| Device | Codename | SoC | Kernel | Status | Decode |
+|---|---|---|---|---|---|
+| Xiaomi Mi MIX | `lithium` | MSM8996 Pro | 3.18 | display, touch keyboard, USB chat | 10.3–17.8 tok/s |
 
 ```
-> What is the capital of Germany? Answer in one sentence.
+[hw] display: 1080 2040  line bytes: 4352
+[hw] touchscreen: event2 ft5x46 x/y range: 0 1080 0 2040
+[hw] key devices: 2
+[hw] userdata: sda15 model ok: 1
+[hw] backlight: /sys/class/leds/lcd-backlight/brightness
+[hw] usb mode (1 android_usb, 2 configfs): 1
 
-The capital of Germany is Berlin.
-[llm.asm/a64] prefill: 24 tok, 26.02 tok/s
-[llm.asm/a64] decode : 7 tok, 17.50 tok/s (threads=4)
+> hello my name is marius. i am a human.        <- typed on the touch keyboard
 ```
-
-Talk to it from the laptop with any serial terminal (`picocom /dev/ttyACM0`,
-or `screen`), in raw mode without local echo.
 
 ## Build and run
 
@@ -97,5 +106,7 @@ Decoding is greedy. The prompt goes through byte-level BPE without the
 
 1. **Done:** native engine, threads, parity with x86-64.
 2. **Done:** Zero-Android `boot.img` with framebuffer console and USB chat.
-3. **Next:** on-screen keyboard on the touch panel, multi-turn chat with a kept KV cache.
-4. **Later:** bare metal on Snapdragon, without a Linux kernel.
+3. **Done:** generic hardware detection, touchscreen and on-screen keyboard, bring-up prompt.
+4. **Next:** CPU governor (decode drops from 17.8 to 10 tok/s without one), multi-turn chat
+   with a kept KV cache, DRM/KMS displays for newer phones.
+5. **Later:** bare metal on Snapdragon, without a Linux kernel.
